@@ -88,6 +88,7 @@ class TenderService:
     ) -> None:
         self.cfg = settings.config.tenders
         self.limit_usd = float(settings.company.zakalat_limiti_usd or 0)
+        self.company = settings.company
         self.files_dir = settings.secrets.data_dir / "lots"
         self.sessionmaker = sessionmaker
         self.sources = sources
@@ -126,6 +127,10 @@ class TenderService:
                 log.info("tenders.scan_ok", extra={"source": name, **stats.__dict__})
             await self.send_pending(now)
             await self.notify_dishes(now)
+            try:  # «Qatnashaman» cards whose deadline passed: did we win?
+                await self.board.check_results(now)
+            except Exception:
+                log.exception("board.check_failed")
             if self.prices is not None:  # a new listing empties the page caches: build them before a visitor comes
                 await self.prices.warm()
             await self.analyze_backlog(now)
@@ -312,6 +317,8 @@ class TenderService:
         """Open supply lots for disposable tableware, nearest deadline first: by name or by the card's items."""
         now = now or now_utc()
         rows, _ = await self.catalog()
+        taken = await self.board.taken()
+        rows = [r for r in rows if (r.source, r.external_id) not in taken]
         infos: dict = {}
         if self.prices is not None:
             try:
@@ -666,8 +673,10 @@ class TenderService:
             lots = (
                 await s.scalars(select(Lot).where(Lot.status.in_(statuses)).order_by(Lot.deadline_at))
             ).all()
+        taken = set() if bidding_only else await self.board.taken()  # on «Qatnashaman»: not in the open list
         return [lot for lot in lots
-                if (not lot.deadline_at or as_utc(lot.deadline_at) > now) and is_it_lot(lot, self.filter)]
+                if (not lot.deadline_at or as_utc(lot.deadline_at) > now) and is_it_lot(lot, self.filter)
+                and (bidding_only or (lot.status != LotStatus.BIDDING and (lot.source, lot.external_id) not in taken))]
 
     async def lot_text(self, ref: str | int, *, full: bool = True) -> tuple[Lot | None, str]:
         async with self.sessionmaker() as s:

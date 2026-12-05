@@ -180,6 +180,14 @@ async def main() -> None:
                           kwargs={"keep_days": tcfg.files_keep_days},
                           next_run_time=datetime.now(UTC) + timedelta(minutes=10),
                           max_instances=1, coalesce=True)
+    pcfg = settings.config.phone
+    if pcfg.tidy_every_min and (pcfg.enabled or tcfg.enabled):  # 🧹 the phone's memory: tabs + cached apps
+        from app.phone.device import Phone
+        from app.phone.tidy import tidy
+
+        scheduler.add_job(tidy, "interval", minutes=pcfg.tidy_every_min, id="phone_tidy",
+                          args=[Phone(pcfg.adb_path, pcfg.cdp_port, pcfg.mdns_cmd)],
+                          next_run_time=datetime.now(UTC) + timedelta(minutes=3), max_instances=1, coalesce=True)
     if settings.config.phone.enabled:
         from app.phone.submitter import PhoneSubmitter
 

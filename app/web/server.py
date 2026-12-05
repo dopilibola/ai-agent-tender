@@ -188,14 +188,15 @@ async def _query_lots(request: web.Request) -> tuple[list[Lot], dict]:
     q = request.query.get("q", "").strip()[:100]
     verdict = request.query.get("v", "")
     status = request.query.get("s", "open")
+    if status == "bidding":  # lots we take part in live on the «Qatnashaman» board now
+        raise web.HTTPSeeOther(f"{d.base}/board")
+    status = status if status in ("open", "all") else "open"
     sort, direction = _sort_params(request, tables.LOT_COLS, "deadline", "asc")
     nf = _num_filters(request)
     now = now_utc()
     async with d.sessionmaker() as s:
         stmt = select(Lot).options(*LOT_LIST)
-        if status == "bidding":
-            stmt = stmt.where(Lot.status == LotStatus.BIDDING)
-        elif status != "all":
+        if status != "all":
             stmt = stmt.where(Lot.status.in_(ACTIVE))
         if verdict in VERDICT_KEY:
             stmt = stmt.where(Lot.verdict == VERDICT_KEY[verdict])
@@ -206,6 +207,12 @@ async def _query_lots(request: web.Request) -> tuple[list[Lot], dict]:
         order = Lot.deadline_at.asc() if status != "all" else Lot.id.desc()
         lots = list((await s.scalars(stmt.order_by(order).limit(MAX_ROWS))).all())
         open_all = (await s.scalars(select(Lot).options(*LOT_LIST).where(Lot.status.in_(ACTIVE)))).all()
+    taken = await d.tenders.board.taken() if d.tenders else set()
+
+    def on_board(lot: Lot) -> bool:  # «Qatnashyapmiz»: shown on the board, not in the lot list
+        return lot.status == LotStatus.BIDDING or (lot.source, lot.external_id) in taken
+
+    lots = [lot for lot in lots if not on_board(lot)]
     if status != "all":  # "all" = everything, incl. closed and lots the AI said are not IT services
         lots = [lot for lot in lots if (not lot.deadline_at or as_utc(lot.deadline_at) > now) and is_it_lot(lot)]
     lots = tables.apply_num_filters(lots, nf, tables._usd_cost, tables._win, lambda lot: tables._a(lot).get("fit_score"))
@@ -213,11 +220,13 @@ async def _query_lots(request: web.Request) -> tuple[list[Lot], dict]:
                                                    "av": lambda lot: lot.advance_percent})
     lots = tables.sort_rows(lots, tables.LOT_COLS, sort, direction)
     live = [lot for lot in open_all if (not lot.deadline_at or as_utc(lot.deadline_at) > now) and is_it_lot(lot)]
+    bidding = sum(on_board(lot) for lot in live)
+    live = [lot for lot in live if not on_board(lot)]
     counts = {
         "open": len(live),
         "good": sum(lot.verdict == "QATNASHAMIZ" for lot in live),
         "maybe": sum(lot.verdict == "SHARTLI" for lot in live),
-        "bidding": sum(lot.status == LotStatus.BIDDING for lot in live),
+        "bidding": bidding,
     }
     return lots, {"q": q, "verdict": verdict, "status": status, "counts": counts, "sort": sort,
                   "direction": direction, "nf": nf, **bands}
@@ -464,7 +473,9 @@ async def _query_catalog(request: web.Request) -> tuple[list, dict]:
     now = now_utc()
     rows, updated = await d.tenders.catalog() if d.tenders else ([], {})
     rate = await d.tenders.fx.get() if d.tenders and d.tenders.fx else None
-    live = [r for r in rows if not r.deadline_at or as_utc(r.deadline_at) > now]
+    taken = await d.tenders.board.taken() if d.tenders else set()  # on «Qatnashaman»: shown there instead
+    live = [r for r in rows if (not r.deadline_at or as_utc(r.deadline_at) > now)
+            and (r.source, r.external_id) not in taken]
     pw = d.tenders.prices if d.tenders else None
     try:
         infos = await pw.lot_infos() if pw else {}
@@ -557,6 +568,8 @@ async def _query_prices(request: web.Request) -> tuple[list, dict]:
     sort, direction = _sort_params(request, cols, "over" if f != "under" else "ratio",
                                    "desc" if f != "under" else "asc")
     rows, state = await pw.comparison() if pw else ([], {"phone": "o'chirilgan (config: tenders.prices)"})
+    taken = await d.tenders.board.taken() if d.tenders else set()  # on «Qatnashaman»: shown there instead
+    rows = [r for r in rows if (r.lot.source, r.lot.external_id) not in taken]
     if pw:
         await _fill_lot_infos(pw, rows)
     rate = await d.tenders.fx.get() if d.tenders and d.tenders.fx else None
@@ -964,6 +977,9 @@ async def board_item_action(request: web.Request) -> web.Response:
         elif action == "remove":
             item = await board.remove(item_id)
             msg = item and f"Lot {item.external_id} ro'yxatdan olib tashlandi"
+        elif action == "check":  # «Natijani tekshirish»: read the lot's site now
+            msg = await board.check_one(item_id)
+            item = await board.get(item_id)
         else:
             raise web.HTTPNotFound()
     except BoardError as e:

@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlalchemy import func, select
 
@@ -22,6 +23,40 @@ from app.tenders.timeutil import as_utc, now_utc
 log = logging.getLogger(__name__)
 
 FETCH_TIMEOUT_S = 90  # a lot that is in no listing is read from its site (phone sources are slow)
+CHECK_EVERY = timedelta(hours=1)  # after the deadline, each open card's lot is read again this often
+CHECK_FOR = timedelta(days=45)  # … until a result shows, but not forever
+CANCELLED_RX = re.compile(r"отмен|аннул|bekor|cancel", re.I)
+FAILED_RX = re.compile(r"не\s*состоя|o.?tmagan|bo.?lmagan", re.I)  # «Не состоялся»: no deal
+
+
+@dataclass(frozen=True)
+class LotResult:
+    """What the site says about a lot after its deadline."""
+    open: bool
+    status: str
+    winner: str = ""
+    winner_tin: str = ""
+    deal_cost: float | None = None
+
+    @property
+    def cancelled(self) -> bool:
+        return bool(CANCELLED_RX.search(self.status))
+
+    @property
+    def failed(self) -> bool:
+        return bool(FAILED_RX.search(self.status))
+
+
+def read_result(rec) -> LotResult:
+    """The result fields of a full lot card. xarid's public card names the winner (providerName / providerInn) and
+    the deal price once the lot is decided; the other sites give the status only."""
+    raw = rec.raw or {}
+    winner = raw.get("providerName") or raw.get("winner_name") or raw.get("winnerName") or ""
+    tin = raw.get("providerInn") or raw.get("winner_tin") or raw.get("winnerInn") or ""
+    deal = raw.get("dealCost") or raw.get("deal_cost") or None
+    return LotResult(open=bool(rec.is_open), status=str(rec.platform_status or "").strip(),
+                     winner=str(winner).strip(), winner_tin=str(tin).strip(),
+                     deal_cost=float(deal) if deal else None)
 
 
 @dataclass(frozen=True)
@@ -77,6 +112,14 @@ class Board:
         async with self.sessionmaker() as s:
             got = (await s.execute(select(BoardItem.stage, func.count()).group_by(BoardItem.stage))).all()
         return {k: n for k, n in got}
+
+    async def taken(self) -> set[tuple[str, str]]:
+        """(source, lot number) of every lot on the board except «Qatnashmadim»: such a lot is no longer shown
+        in the lot lists (IT, goods, services, dishes, Uzum prices): it lives on the board."""
+        async with self.sessionmaker() as s:
+            got = (await s.execute(select(BoardItem.source, BoardItem.external_id)
+                                   .where(BoardItem.stage != "dropped"))).all()
+        return {(src, ext) for src, ext in got}
 
     async def find(self, source: str, external_id: str) -> BoardItem | None:
         async with self.sessionmaker() as s:
@@ -152,6 +195,105 @@ class Board:
             await self.add(lot.id)
         elif status != LotStatus.BIDDING and item is not None and item.stage in OPEN_STAGES:
             await self.set_stage(item.id, "dropped")
+
+    # ── results ─────────────────────────────────────────────────────────────
+    async def check_one(self, item_id: int) -> str:
+        """«Natijani tekshirish» on a card: read the lot's site now, whatever the stage and deadline."""
+        item = await self.get(item_id)
+        if item is None:
+            raise BoardError("Karta topilmadi")
+        src = (self.tenders.sources if self.tenders else {}).get(item.source)
+        if src is None:
+            raise BoardError("Bu sayt hozir o'chirilgan.")
+        try:
+            res = read_result(await asyncio.wait_for(src.get_lot(item.external_id), FETCH_TIMEOUT_S))
+        except Exception as e:
+            raise BoardError("Lot saytdan o'qilmadi (telefon o'chiq yoki sayt javob bermadi).") from e
+        news = await self._apply_result(item, res, now_utc())
+        if news:
+            await self._send(news)
+        return f"Lot {item.external_id}: {item.result or res.status or 'natija yo‘q'}"
+
+    async def check_results(self, now: datetime | None = None) -> list[tuple[BoardItem, str]]:
+        """Read again, from its site, every card still in an open stage whose deadline has passed; when the site
+        shows the result, move the card (🏆 / ❌ / 🚫) and send one Telegram message. Returns (card, message)."""
+        now = now or now_utc()
+        async with self.sessionmaker() as s:
+            items = list((await s.scalars(select(BoardItem).where(BoardItem.stage.in_(OPEN_STAGES)))).all())
+        due = [it for it in items if it.deadline_at and as_utc(it.deadline_at) <= now
+               and now - as_utc(it.deadline_at) <= CHECK_FOR
+               and (it.checked_at is None or now - as_utc(it.checked_at) >= CHECK_EVERY)]
+        done: list[tuple[BoardItem, str]] = []
+        for it in due:
+            src = (self.tenders.sources if self.tenders else {}).get(it.source)
+            if src is None:
+                continue
+            try:
+                res = read_result(await asyncio.wait_for(src.get_lot(it.external_id), FETCH_TIMEOUT_S))
+            except Exception as e:
+                log.warning("board.result_failed", extra={"lot": f"{it.source}-{it.external_id}", "err": str(e)[:200]})
+                continue
+            msg = await self._apply_result(it, res, now)
+            if msg:
+                done.append((it, msg))
+                await self._send(msg)
+        return done
+
+    def _is_us(self, res: LotResult) -> bool:
+        company = getattr(getattr(self.tenders, "company", None), "stir", "") or ""
+        mine = re.sub(r"\D", "", str(company))
+        return bool(mine) and re.sub(r"\D", "", res.winner_tin) == mine
+
+    async def _apply_result(self, it: BoardItem, res: LotResult, now: datetime) -> str:
+        """Store what the site says; the Telegram text when there is news (a result, or the status changed)."""
+        link = f'<a href="{cards.esc(it.url)}">{cards.esc(it.external_id)}</a>' if it.url else cards.esc(it.external_id)
+        head = f"lot {link} — {cards.esc(cards.short(it.title, 90))}"
+        stage, text = None, ""
+        if res.winner or res.winner_tin:
+            price = f", {cards.money_exact(res.deal_cost, it.currency)}" if res.deal_cost else ""
+            who = f"{res.winner or '?'}" + (f" (STIR {res.winner_tin})" if res.winner_tin else "")
+            if self._is_us(res):
+                stage, text = "won", f"G'olib: biz{price}"
+                news = (f"🏆 <b>Yutdik!</b> {head}\nG'olib: {cards.esc(who)}{cards.esc(price)}\n"
+                        "Keyingi qadam: shartnomani imzolash muddati va avansni saytda tekshiring.")
+            else:
+                stage = "lost" if it.stage == "submitted" else "dropped"
+                text = f"G'olib: {who}{price}"
+                news = f"❌ <b>Yutqazdik</b>: {head}\nG'olib: {cards.esc(who)}{cards.esc(price)}"
+        elif res.cancelled:
+            stage, text = "dropped", f"Saytda: {res.status} (lot bekor qilindi)"
+            news = f"🚫 Lot bekor qilindi: {head}\nSaytdagi holat: {cards.esc(res.status)}"
+        elif res.failed:
+            stage, text = "dropped", f"Saytda: {res.status} (savdo bo'lmadi)"
+            news = f"🚫 Savdo bo'lmadi: {head}\nSaytdagi holat: {cards.esc(res.status)}"
+        else:
+            text = f"Saytda: {res.status or '?'}" + ("" if not res.open else " · natija hali yo'q")
+            news = (f"📋 Natija hali e'lon qilinmagan: {head}\nSaytdagi holat: {cards.esc(res.status)}"
+                    if res.status and text != it.result and not res.open else "")
+        changed = text != it.result
+        async with self.sessionmaker() as s:
+            row = await s.get(BoardItem, it.id)
+            if row is None:
+                return ""
+            row.result, row.checked_at = text, now
+            if stage and row.stage != stage:
+                row.stage, row.stage_at, row.position = stage, now, 0
+            await s.commit()
+            it.result, it.checked_at, it.stage = row.result, row.checked_at, row.stage
+        if stage:
+            await self._sync_lot(it)
+        log.info("board.result", extra={"lot": f"{it.source}-{it.external_id}", "status": res.status,
+                                        "stage": it.stage, "winner_tin": res.winner_tin})
+        return news if changed else ""
+
+    async def _send(self, text: str) -> None:
+        sender = getattr(self.tenders, "sender", None)
+        if sender is None:
+            return
+        try:
+            await sender.send(text)
+        except Exception:
+            log.exception("board.notify_failed")
 
     # ── helpers ─────────────────────────────────────────────────────────────
     async def _sync_lot(self, item: BoardItem) -> None:

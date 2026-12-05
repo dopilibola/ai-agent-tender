@@ -33,6 +33,7 @@ cursor:grab;display:flex;flex-direction:column;gap:6px;font-size:13px}
 .kcard .m{color:var(--muted);display:flex;flex-wrap:wrap;gap:2px 8px}
 .kcard .money{display:grid;grid-template-columns:auto 1fr;gap:2px 8px}.kcard .money span{color:var(--muted)}
 .kcard .dl.soon{color:var(--bad);font-weight:500}.kcard .dl.past{color:var(--faint);text-decoration:line-through}
+.kcard .res{background:var(--brand-bg);border-radius:8px;padding:6px 8px;color:var(--ink)}
 .kcard .note{background:var(--soft);border-radius:8px;padding:6px 8px;white-space:pre-wrap;color:var(--ink)}
 .kcard .acts{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:2px}
 .kcard select{height:32px;font-size:13px;padding:0 8px;max-width:100%}
@@ -64,6 +65,9 @@ def _card(ctx: Ctx, it: BoardItem, now) -> str:
     if it.advance:
         money.append(("Avans", it.advance))
     note = f'<div class="note">{h(it.note)}</div>' if it.note else ""
+    if it.result:
+        checked = f" · {fmt_local(it.checked_at)}" if it.checked_at else ""
+        note = f'<div class="res" title="Saytdan o\'qilgan natija{h(checked)}">{h(it.result)}</div>' + note
     summary = "Izohni o'zgartirish" if it.note else "+ Izoh qo'shish"
     return f"""<article class="kcard" draggable="true" data-id="{it.id}" id="b{it.id}">
 <a class="t" href="{h(it.url or '#')}" target="_blank" rel="noopener noreferrer nofollow">{h(it.title or key)}</a>
@@ -73,7 +77,11 @@ def _card(ctx: Ctx, it: BoardItem, now) -> str:
 <div class="acts"><form method="post" action="{h(ctx.url(f'/board/{it.id}/stage'))}" class="stagef">{csrf}
 <select name="stage" aria-label="Bosqich">{options}</select>
 <noscript><button class="xs" type="submit">OK</button></noscript></form>
-{chat_button(ctx, key)}</div>
+{chat_button(ctx, key)}
+<form method="post" action="{h(ctx.url(f'/board/{it.id}/check'))}">{csrf}
+<button class="btn ghost xs" type="submit"
+title="Lotning saytdagi holati va g'olibini hozir tekshirish">Natijani tekshirish</button>
+</form></div>
 <details><summary>{h(summary)}</summary>
 <form method="post" action="{h(ctx.url(f'/board/{it.id}/note'))}">{csrf}
 <textarea name="note" maxlength="2000"
@@ -108,6 +116,8 @@ def board_page(ctx: Ctx, items: list[BoardItem]) -> str:
                     f'<span class="n">{len(by_stage.get(s.key, []))}</span></header>'
                     f'{cards or "<div class=empty>Kartani shu yerga sudrang</div>"}</section>')
     note = ('<p class="sub">Lotni bosqichdan bosqichga sudrab o\'tkazing yoki kartadagi menyudan tanlang. '
+            "Muddati o'tgan lotlarning natijasini bot har soatda saytdan o'zi tekshiradi: yutsak «Yutdik»ga, "
+            "boshqa kompaniya yutsa «Yutqazdik»ga o'tkazadi va Telegram'ga yozadi. "
             "IT lotlarda «Qatnashaman» eslatmalarni yoqadi (savol muddati, zakalat, topshirishga 24 va 3 soat), "
             "«Qatnashmadim» — o'chiradi. Lotni bu yerga havola orqali, lot sahifasidagi «Qatnashaman» tugmasi yoki "
             "Telegram'dagi «📌 Qatnashamiz» bilan qo'shish mumkin.</p>")

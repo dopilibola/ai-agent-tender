@@ -546,11 +546,11 @@ def tenders_page(ctx: Ctx, lots: list[Lot], *, q: str, verdict: str, status: str
              + stat("Ochiq IT lotlar", counts.get("open", 0), "muddati o'tmaganlar")
              + stat("Qatnashsa bo'ladi", counts.get("good", 0), "AI xulosasi: qatnashamiz", blue=True)
              + stat("Shartli", counts.get("maybe", 0), "qo'shimcha tekshirish kerak")
-             + stat("Qatnashyapmiz", counts.get("bidding", 0), "ariza topshirilmoqda"))
+             + stat("Qatnashyapmiz", counts.get("bidding", 0), "«Qatnashaman» ro'yxatida, bu yerda chiqmaydi"))
     inner = (f'<input type="search" name="q" value="{h(q)}" placeholder="Qidirish: nomi, buyurtmachi, lot raqami…">'
              f'<select name="v">{_opt("", verdict, "Barcha xulosalar")}{_opt("good", verdict, "Qatnashamiz")}'
              f'{_opt("maybe", verdict, "Shartli")}{_opt("bad", verdict, "Yo‘q")}</select>'
-             f'<select name="s">{_opt("open", status, "Ochiqlar")}{_opt("bidding", status, "Qatnashayotganlar")}'
+             f'<select name="s">{_opt("open", status, "Ochiqlar")}'
              f'{_opt("all", status, "Hammasi (yopilgan va IT emaslar bilan)")}</select>'
              f'<input type="hidden" name="sm" value="{h(sm)}"><input type="hidden" name="zk" value="{h(zk)}"><input type="hidden" name="av" value="{h(av)}">'
              f'{num_inputs(nf)}{_sort_inputs(sort, direction)}')

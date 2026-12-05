@@ -106,6 +106,7 @@ class PhoneConfig(BaseModel):
     cdp_port: int = 9222
     max_steps: int = Field(25, ge=3, le=60)
     step_delay_s: float = Field(1.5, ge=0)
+    tidy_every_min: int = Field(30, ge=0)  # close extra Chrome tabs + cached background apps (0 = off)
 
 
 class EmailWatchConfig(BaseModel):
@@ -278,6 +279,7 @@ class Company(BaseModel):
     model_config = {"extra": "allow"}  # everything is passed to Gemini as context
 
     nomi: str = ""
+    stir: str = ""  # the company's tax number: how a lot's winner is recognised as us
     zakalat_limiti_usd: float = 0
     tillar: list[str] = []
 

@@ -96,6 +96,8 @@ async def _send_board(message: Message, svc: TenderService) -> None:
             link = f'<a href="{cards.esc(i.url)}">{cards.esc(i.external_id)}</a>' if i.url else cards.esc(i.external_id)
             lines.append(f"• {link} {cards.esc(cards.short(i.title, 80))} — "
                          f"{cards.money_uzs(i.start_cost, i.currency)}{when}")
+            if i.result:
+                lines.append(f"   ↳ {cards.esc(cards.short(i.result, 150))}")
     lost = sum(1 for i in items if i.stage in ("lost", "dropped"))
     if lost:
         lines.append(f"\n❌/🚫 Yutqazilgan va qatnashilmagan: {lost} ta (saytda ko'rinadi)")

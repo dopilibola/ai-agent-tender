@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from sqlalchemy import select
 
-from app.db.models import KV, Lot, LotStatus
+from app.db.models import KV, BoardItem, Lot, LotStatus
 from app.tenders.board import BoardError
 from app.tenders.catalog import KV_PREFIX, CatalogRow
 from app.tenders.schemas import LotSummary
@@ -96,3 +96,84 @@ async def test_board_page_and_drag_drop(client):  # noqa: F811
     assert r.status == 303
     html = await (await client.get("/tender/board")).text()
     assert 'class="kcard"' not in html
+
+
+async def test_lots_on_board_leave_the_lot_lists(svc, sessionmaker):
+    assert [lot.external_id for lot in await svc.open_lots()] == ["525968"]
+    item, _ = await svc.board.add("etender-525968")
+    await svc.board.add("xarid-153457")
+    assert await svc.open_lots() == []  # «Qatnashyapmiz»: only on the board
+    assert await svc.board.taken() == {("etender", "525968"), ("xarid", "153457")}
+    await svc.board.set_stage(item.id, "dropped")  # not taking part after all: back in the list
+    assert [lot.external_id for lot in await svc.open_lots()] == ["525968"]
+
+
+async def test_lot_list_page_hides_board_lots(client):  # noqa: F811
+    await login(client)
+    assert "525968" in await (await client.get("/tender/lots")).text()
+    token = await csrf(client, "/tender/board")
+    await client.post("/tender/board/add", data={"csrf": token, "ref": "etender-525968"}, allow_redirects=False)
+    html = await (await client.get("/tender/lots")).text()
+    assert "/lot/1\"" not in html and "525968" not in html.split('class="stats"')[1]
+    r = await client.get("/tender/lots?s=bidding", allow_redirects=False)
+    assert r.status == 303 and r.headers["Location"].endswith("/board")
+
+
+class FakeXarid:
+    def __init__(self):
+        self.raw = {"statusId": 2, "statusName": "Опубликован"}
+
+    async def get_lot(self, external_id):
+        from app.tenders.schemas import LotRecord
+
+        return LotRecord(source="xarid", external_id=external_id, url="https://xarid.uzex.uz/x", title="Portal",
+                         platform_status=self.raw["statusName"], is_open=self.raw["statusId"] == 2, raw=self.raw)
+
+
+class Msgs:
+    def __init__(self):
+        self.sent = []
+
+    async def send(self, text, reply_markup=None, **kw):
+        self.sent.append(text)
+
+
+async def test_result_check_moves_card_and_tells_telegram(settings, sessionmaker):
+    settings.company.stir = "313148772"
+    site, msgs = FakeXarid(), Msgs()
+    svc = TenderService(settings, sessionmaker, {"xarid": site}, msgs)
+    async with sessionmaker() as db:
+        row = CatalogRow.from_summary(LotSummary(source="xarid", external_id="153735", url="https://xarid.uzex.uz/x",
+                                                 title="Uychi portal", deadline_at=FUTURE, start_cost=49455000),
+                                      "it")
+        db.add(KV(key=KV_PREFIX + "xarid", value={"at": FUTURE.isoformat(), "rows": [row.to_json()]}))
+        await db.commit()
+    item, _ = await svc.board.add("xarid-153735")
+    await svc.board.set_stage(item.id, "submitted")
+    assert await svc.board.check_results(FUTURE - timedelta(days=1)) == []  # deadline not passed: no visit
+    after = FUTURE + timedelta(hours=2)
+    assert await svc.board.check_results(after) == []  # still «Опубликован»: nothing to say
+    assert await svc.board.check_results(after + timedelta(minutes=10)) == []  # checked an hour ago: wait
+    site.raw = {"statusId": 5, "statusName": "Завершен", "providerName": "QUTLIYA MChJ",
+                "providerInn": "313148772", "dealCost": 44010000.0}
+    got = await svc.board.check_results(after + timedelta(hours=2))
+    assert len(got) == 1 and "Yutdik" in msgs.sent[-1] and "44 010 000" in msgs.sent[-1]
+    item = await svc.board.get(item.id)
+    assert item.stage == "won" and "biz" in item.result
+    assert await svc.board.check_results(after + timedelta(hours=4)) == []  # final stage: no more checks
+
+
+async def test_result_check_other_winner(settings, sessionmaker):
+    settings.company.stir = "313148772"
+    site, msgs = FakeXarid(), Msgs()
+    site.raw = {"statusId": 5, "statusName": "Завершен", "providerName": "Boshqa MChJ", "providerInn": "301234567",
+                "dealCost": 40000000.0}
+    svc = TenderService(settings, sessionmaker, {"xarid": site}, msgs)
+    item, _ = await svc.board.add("xarid-153735")  # not in any listing: read from the site
+    async with sessionmaker() as db:
+        row = await db.get(BoardItem, item.id)
+        row.stage, row.deadline_at = "submitted", FUTURE - timedelta(days=10)
+        await db.commit()
+    await svc.board.check_results()
+    item = await svc.board.get(item.id)
+    assert item.stage == "lost" and "Boshqa MChJ" in item.result and "Yutqazdik" in msgs.sent[-1]

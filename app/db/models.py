@@ -361,3 +361,5 @@ class BoardItem(Base):
     position: Mapped[int] = mapped_column(Integer, default=0)  # order inside a column
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     stage_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    result: Mapped[str] = mapped_column(Text, default="")  # what the site says after the deadline (winner, price)
+    checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # last result check
