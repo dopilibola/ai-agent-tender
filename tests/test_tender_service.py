@@ -102,7 +102,7 @@ async def test_scan_finds_it_lot_and_notifies_once(settings, sessionmaker):
     assert len(cards) >= 1
     card = next(m for m in cards if "523525" in m)
     assert "1.7 mlrd so'm" in card and "≈ $141,667" in card
-    assert "Zakalat 1% = 17 mln (≈ $1,417)" in card and "❌ limitdan oshadi" in card
+    assert "Kiritiladigan pul: zakalat 1% = 17 000 000 so'm (≈ $1,417)" in card and "❌ limitdan oshadi" in card
     assert "Narx 30% / texnik 70% | O'tish bali 15" in card
     assert "17.11.2026 16:13" in card
 

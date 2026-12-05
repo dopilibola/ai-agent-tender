@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import hashlib
 import json
 import logging
@@ -32,7 +33,9 @@ from sqlalchemy import delete, select
 
 from app.db.models import KV
 from app.tenders.catalog import CatalogRow
+from app.tenders.disposables import items_match, likely_category
 from app.tenders.schemas import LotRecord
+from app.tenders.sources import hayotbirja
 from app.tenders.timeutil import as_utc, now_utc
 
 log = logging.getLogger(__name__)
@@ -42,6 +45,8 @@ KV_UZUM = "uzum:"
 KV_STATE = "uzum_state"
 RATES_TTL_S = 600
 CMP_TTL_S = 60
+HB_MONEY_V = 1  # Hayot birja cards kept without it were read before deposits were: read once more
+ADV_V = 1  # xarid / Hayot birja cards kept without it hold a rounded advance: read once more
 KV_AI = "pai:"  # Gemini summary of one goods lot (app/tenders/goods_ai.py)
 MIN_HITS = 3  # fewer matching Uzum products → no comparison
 MAX_RATIO = 20  # 20× apart = a different product (industrial transformer vs a retail one), not a price gap
@@ -126,25 +131,32 @@ def _iso(v: datetime | None) -> str | None:
 
 def details_from_record(rec: LotRecord) -> dict[str, Any]:
     """The lot card fields shown on the lot page and given to the AI summary."""
-    return {
+    out = {
         "title": rec.title, "description": (rec.description or "")[:4000], "type": rec.lot_type,
         "customer": rec.customer_name, "tin": rec.customer_tin, "region": rec.customer_region,
         "cost": rec.start_cost, "cur": rec.currency, "published": _iso(rec.published_at),
         "deadline": _iso(rec.deadline_at), "pledge_pct": rec.pledge_percent, "pledge": rec.pledge_amount,
-        "advance_pct": rec.advance_percent, "pay_days": rec.payment_days, "exec_days": rec.execution_days,
+        "advance_pct": rec.advance_percent, "advance": rec.advance_amount, "adv_v": ADV_V,
+        "pay_days": rec.payment_days, "exec_days": rec.execution_days,
         "warranty": rec.warranty, "valuation": rec.valuation_method, "financing": rec.financing_source,
         "qualification": [q for q in rec.qualification if q][:20], "languages": rec.languages,
         "status": rec.platform_status, "files": [{"label": f.label, "name": f.name or "", "ext": f.ext or ""}
                                                 for f in rec.files][:30],
     }
+    if rec.source == "hayotbirja":
+        out["money_v"] = HB_MONEY_V
+        out["fee"] = hayotbirja.fee_uzs(rec.start_cost) if rec.currency == "UZS" else None
+    return out
 
 
+@functools.lru_cache(maxsize=4096)
 def is_piece(unit: str) -> bool:
     u = unit.lower()
     return not u or any(u.startswith(p) for p in PIECE_UNITS)
 
 
 # ── Query + matching ───────────────────────────────────────────────────────
+@functools.lru_cache(maxsize=131072)
 def norm(text: str) -> str:
     t = text.lower().replace("ё", "е")
     t = re.sub(r"[ʻʼ’‘`']", "", t)
@@ -159,6 +171,7 @@ def translit(text: str) -> str:
     return "".join(out)
 
 
+@functools.lru_cache(maxsize=65536)
 def search_query(name: str) -> tuple[str, str]:
     """(locale, text) for uzum.uz search. Uzbek Cyrillic → Latin (Uzum is Latin in uz), Russian → ru."""
     text = re.sub(r"\([^)]*\)", " ", name)  # «(на закупку …)» and codes in brackets add noise
@@ -409,6 +422,9 @@ class PriceWatch:
         self._cmp_cache: tuple[tuple, list[PriceRow], dict[str, Any]] | None = None
         self._infos_cache: tuple[tuple, dict[str, dict[str, Any]]] | None = None
         self._match_memo: dict[tuple, tuple] = {}
+        # In-memory copy of the pitems:/uzum:/pai: rows (only this class writes them). Re-reading and
+        # JSON-decoding ~7000 rows on every page build after each card save made the site slow.
+        self._mem: dict[str, dict[str, dict]] = {}
 
     async def run(self) -> None:
         if self._lock.locked():
@@ -427,6 +443,7 @@ class PriceWatch:
                                           "phone": phone, "analyzed": analyzed})
             log.info("prices.run", extra={"lots": len(lots), "fetched": fetched, "searched": searched,
                                           "phone": phone, "analyzed": analyzed})
+            await self.tenders.notify_dishes()  # lots recognised by their items, now that the cards are read
         await self.warm()
 
     async def warm(self) -> None:
@@ -473,8 +490,14 @@ class PriceWatch:
             return (r.start_cost or 0) * rates.get(r.currency, 0)
 
         mine = [r for r in lots if r.source in self.tenders.sources]
-        new = sorted((r for r in mine if r.id not in have), key=size, reverse=True)
-        old = sorted((r for r in mine if r.id in have and not have[r.id].get("d")), key=size, reverse=True)
+        new = sorted((r for r in mine if r.id not in have),
+                     key=lambda r: (likely_category(r.title), size(r)), reverse=True)
+        def outdated(r: CatalogRow) -> bool:
+            d = have[r.id].get("d")
+            return not d or (r.source == "hayotbirja" and d.get("money_v") != HB_MONEY_V) or (
+                r.source in ("xarid", "hayotbirja") and d.get("adv_v") != ADV_V)
+
+        old = sorted((r for r in mine if r.id in have and outdated(r)), key=size, reverse=True)
         todo, phone_left = [], self.cfg.max_phone_lots_per_run
         for r in new + old:  # cards read before details were kept: once more
             if len(todo) >= self.cfg.max_lots_per_run:
@@ -484,22 +507,45 @@ class PriceWatch:
                     continue
                 phone_left -= 1
             todo.append(r)
-        done = fails = 0
+        done = fails = phone_fails = 0
         for r in todo:
+            by_phone = getattr(self.tenders.sources[r.source], "phone_based", False)
+            if by_phone and phone_fails >= 3:
+                continue  # the phone is off: the cards read over HTTP still go on
             try:
                 rec = await self.tenders.sources[r.source].get_lot(r.external_id)
             except Exception as e:
-                fails += 1
+                if by_phone:
+                    phone_fails += 1
+                else:
+                    fails += 1
                 log.warning("prices.lot_failed", extra={"lot": r.id, "err": str(e)[:200]})
                 if fails >= 3:
                     break
                 continue
-            fails = 0
+            if by_phone:
+                phone_fails = 0
+            else:
+                fails = 0
+            self._fill_from_row(rec, r)
             await self._kv_set(KV_ITEMS + r.id, {"at": now_utc().isoformat(), "cur": rec.currency or r.currency,
                                                  "items": [i.to_json() for i in items_from_record(rec)],
                                                  "d": details_from_record(rec)})
             done += 1
         return done
+
+    @staticmethod
+    def _fill_from_row(rec: LotRecord, r: CatalogRow) -> None:
+        """A Hayot birja card read from the cache after a restart misses what only the list shows."""
+        if rec.source != "hayotbirja":
+            return
+        rec.lot_type = rec.lot_type or r.lot_type
+        rec.deadline_at = rec.deadline_at or r.deadline_at
+        rec.customer_name = rec.customer_name or r.customer_name
+        rec.customer_region = rec.customer_region or r.customer_region
+        if r.start_cost:
+            rec.start_cost, rec.currency = r.start_cost, r.currency
+        hayotbirja.fill_money(rec)
 
     async def _prune(self, open_ids: set[str]) -> None:
         async with self.sessionmaker() as s:
@@ -510,22 +556,32 @@ class PriceWatch:
             if stale:
                 await s.execute(delete(KV).where(KV.key.in_(stale)))
                 self._gen += 1
+                self._mem.clear()
             old = (now_utc() - timedelta(days=self.cfg.cache_days * 4)).isoformat()
             uz = (await s.scalars(select(KV).where(KV.key.like(KV_UZUM + "%")))).all()
             for kv in uz:
                 if (kv.value or {}).get("at", "") < old:
                     await s.delete(kv)
+                    self._mem.pop(KV_UZUM, None)
             await s.commit()
 
+    async def _rows(self, prefix: str) -> dict[str, dict]:
+        """All KV rows under `prefix` (full key → value), read from the database once, then kept current."""
+        rows = self._mem.get(prefix)
+        if rows is None:
+            async with self.sessionmaker() as s:
+                kvs = (await s.scalars(select(KV).where(KV.key.like(prefix + "%")))).all()
+            rows = self._mem[prefix] = {kv.key: kv.value or {} for kv in kvs}
+        return rows
+
     async def _items(self) -> dict[str, dict]:
-        async with self.sessionmaker() as s:
-            kvs = (await s.scalars(select(KV).where(KV.key.like(KV_ITEMS + "%")))).all()
-        return {kv.key[len(KV_ITEMS):]: kv.value or {} for kv in kvs}
+        return {k[len(KV_ITEMS):]: v for k, v in (await self._rows(KV_ITEMS)).items()}
 
     async def _uzum_cache(self) -> dict[str, dict]:
-        async with self.sessionmaker() as s:
-            kvs = (await s.scalars(select(KV).where(KV.key.like(KV_UZUM + "%")))).all()
-        return {kv.key: kv.value or {} for kv in kvs}
+        return dict(await self._rows(KV_UZUM))
+
+    async def _ai_all(self) -> dict[str, dict]:
+        return {k[len(KV_AI):]: v for k, v in (await self._rows(KV_AI)).items()}
 
     async def _search(self, lots: list[CatalogRow]) -> tuple[int, str]:
         if self.cfg.max_searches_per_run <= 0:
@@ -574,6 +630,10 @@ class PriceWatch:
             return done, f"telefon: {e}"[:200]
         return done, "ok"
 
+    async def cached_detail(self, lot_id: str) -> dict[str, Any]:
+        """The lot card fields already read (no site visit); {} when the card was not read yet."""
+        return dict((await self._rows(KV_ITEMS)).get(KV_ITEMS + lot_id, {}).get("d") or {})
+
     async def lot_detail(self, lot: CatalogRow) -> dict[str, Any]:
         """Lot card fields; lots fetched before details were kept are opened once more and cached."""
         async with self.sessionmaker() as s:
@@ -589,6 +649,7 @@ class PriceWatch:
         except Exception as e:
             log.warning("prices.detail_failed", extra={"lot": lot.id, "err": str(e)[:200]})
             return {}
+        self._fill_from_row(rec, lot)
         value["d"] = details_from_record(rec)
         value.setdefault("items", [i.to_json() for i in items_from_record(rec)])
         value.setdefault("cur", rec.currency or lot.currency)
@@ -601,9 +662,7 @@ class PriceWatch:
         if self.analyzer is None or not self.cfg.ai_per_run:
             return 0
         items = await self._items()
-        async with self.sessionmaker() as s:
-            done = {kv.key[len(KV_AI):]: kv.value or {} for kv in
-                    (await s.scalars(select(KV).where(KV.key.like(KV_AI + "%")))).all()}
+        done = await self._ai_all()
         rates = await self._rates()
         soon = now_utc() + timedelta(hours=3)
 
@@ -641,9 +700,7 @@ class PriceWatch:
 
     async def _lot_infos(self, rates: dict[str, float]) -> dict[str, dict[str, Any]]:
         items = await self._items()
-        async with self.sessionmaker() as s:
-            ai = {kv.key[len(KV_AI):]: kv.value or {} for kv in
-                  (await s.scalars(select(KV).where(KV.key.like(KV_AI + "%")))).all()}
+        ai = await self._ai_all()
         out: dict[str, dict[str, Any]] = {}
         for lot_id, v in items.items():
             d = v.get("d")
@@ -653,7 +710,16 @@ class PriceWatch:
             rate = rates.get(d.get("cur") or v.get("cur") or "UZS")
             info: dict[str, Any] = {"pledge_pct": pct or None,
                                     "pledge_uzs": (amount * rate if amount and rate else None) if pct else 0.0}
+            if lot_id.startswith("hayotbirja-"):
+                info["fee"] = d.get("fee")
+                if pct is None:  # not stated publicly (or not read yet): unknown is not «no deposit»
+                    info["pledge_uzs"], info["pledge_unknown"] = None, True
             info["advance_pct"] = d.get("advance_pct")
+            if d.get("advance_pct") is not None:  # the sum as the site states it, else share × price
+                adv = d.get("advance") if d.get("advance") is not None else \
+                    (d["advance_pct"] * d["cost"] / 100 if d.get("cost") else None)
+                info["advance_uzs"] = adv * rate if adv is not None and rate else None
+            info["dish_names"] = items_match(v.get("items") or [], d.get("description") or "")
             a = ai.get(lot_id) or {}
             if a and not a.get("error"):
                 info["ai_verdict"] = a.get("supplier_verdict") or ""
@@ -700,6 +766,9 @@ class PriceWatch:
             else:
                 row.value = value
             await s.commit()
+        for prefix, rows in self._mem.items():
+            if key.startswith(prefix):
+                rows[key] = value
 
     async def comparison(self) -> tuple[list[PriceRow], dict[str, Any]]:
         """Every item line of every open goods lot that has its card cached, with a status
@@ -734,8 +803,7 @@ class PriceWatch:
         cache = await self._uzum_cache()
         async with self.sessionmaker() as s:
             st = await s.get(KV, KV_STATE)
-            ai = {kv.key[len(KV_AI):]: (kv.value or {}) for kv in
-                  (await s.scalars(select(KV).where(KV.key.like(KV_AI + "%")))).all()}
+        ai = await self._ai_all()
         state = dict(st.value or {}) if st else {}
         rows: list[PriceRow] = []
         for lot_id, v in items.items():

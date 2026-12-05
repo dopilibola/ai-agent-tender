@@ -186,6 +186,7 @@ class TendersConfig(BaseModel):
     max_detail_fetches_per_run: int = Field(40, ge=0)
     download_files: bool = True
     max_file_mb: float = 25
+    files_keep_days: int = 30  # downloaded lot files (data/lots, data/lot_chat) are removed after this
     daily_report_time: str = "09:00"
     questions_deadline_days_before: int = 5
     deposit_reminder_workdays: int = 3

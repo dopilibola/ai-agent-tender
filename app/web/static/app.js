@@ -97,3 +97,67 @@ document.addEventListener('input', function (e) {
   e.target.style.height = 'auto';
   e.target.style.height = Math.min(e.target.scrollHeight + 2, 200) + 'px';
 });
+// 📋 «Qatnashaman» board: drag a card to another column (or pick the stage on the card) → POST the new stage.
+(function () {
+  function board() { return document.querySelector('.kanban'); }
+  function recount() {
+    document.querySelectorAll('.kcol').forEach(function (col) {
+      var n = col.querySelectorAll('.kcard').length;
+      col.querySelector('header .n').textContent = n;
+      var empty = col.querySelector('.empty');
+      if (n && empty) empty.remove();
+      if (!n && !empty) {
+        var d = document.createElement('div'); d.className = 'empty'; d.textContent = 'Kartani shu yerga sudrang';
+        col.appendChild(d);
+      }
+    });
+  }
+  function save(card, stage) {
+    var b = board(), fd = new FormData();
+    fd.append('csrf', b.dataset.csrf);
+    fd.append('stage', stage);
+    return fetch(b.dataset.base + '/' + card.dataset.id + '/stage', {
+      method: 'POST', body: fd, credentials: 'same-origin', headers: { 'X-Requested-With': 'fetch' }
+    }).then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); });
+  }
+  function move(card, stage) {
+    var col = document.querySelector('.kcol[data-stage="' + stage + '"]');
+    var from = card.parentElement;
+    if (!col || from === col) return;
+    col.insertBefore(card, col.querySelector('.kcard'));
+    card.querySelector('select[name=stage]').value = stage;
+    recount();
+    save(card, stage).catch(function () { from.appendChild(card); recount(); alert('Saqlanmadi — sahifani yangilang'); });
+  }
+  var dragged = null;
+  document.addEventListener('dragstart', function (e) {
+    var c = e.target.closest && e.target.closest('.kcard');
+    if (!c) return;
+    dragged = c; c.classList.add('dragging');
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', c.dataset.id);
+  });
+  document.addEventListener('dragend', function () {
+    if (dragged) dragged.classList.remove('dragging');
+    dragged = null;
+    document.querySelectorAll('.kcol.over').forEach(function (c) { c.classList.remove('over'); });
+  });
+  document.addEventListener('dragover', function (e) {
+    var col = dragged && e.target.closest && e.target.closest('.kcol');
+    if (!col) return;
+    e.preventDefault();
+    document.querySelectorAll('.kcol.over').forEach(function (c) { if (c !== col) c.classList.remove('over'); });
+    col.classList.add('over');
+  });
+  document.addEventListener('drop', function (e) {
+    var col = dragged && e.target.closest && e.target.closest('.kcol');
+    if (!col) return;
+    e.preventDefault();
+    col.classList.remove('over');
+    move(dragged, col.dataset.stage);
+  });
+  document.addEventListener('change', function (e) {
+    if (!e.target.matches('.kcard form.stagef select')) return;
+    move(e.target.closest('.kcard'), e.target.value);
+  });
+})();

@@ -38,6 +38,8 @@ COMMANDS = [
     BotCommand(command="start", description="Asosiy menyu"),
     BotCommand(command="tenders", description="🏛 Tenderlar menyusi"),
     BotCommand(command="list", description="🏛 Ochiq IT lotlar"),
+    BotCommand(command="idish", description="🥤 Bir martalik idish lotlari"),
+    BotCommand(command="qatnashaman", description="📋 Qatnashayotgan tenderlarim"),
     BotCommand(command="lot", description="🏛 Lot to'liq ma'lumoti: /lot 524524"),
     BotCommand(command="bid", description="🏛 Qatnashamiz: /bid 524524"),
     BotCommand(command="ignore", description="🏛 Kerak emas: /ignore 524524"),
@@ -170,6 +172,14 @@ async def main() -> None:
                           max_instances=1, coalesce=True)
         scheduler.add_job(tender_service.send_daily_report, "cron", hour=hh, minute=mm,
                           id="tenders_daily_report", max_instances=1, coalesce=True)
+        from app.tenders.file_cleanup import purge_old_lot_files
+
+        data_dir = settings.secrets.data_dir
+        scheduler.add_job(asyncio.to_thread, "cron", hour=4, minute=30, id="lot_files_cleanup",
+                          args=[purge_old_lot_files, [data_dir / "lots", data_dir / "lot_chat"]],
+                          kwargs={"keep_days": tcfg.files_keep_days},
+                          next_run_time=datetime.now(UTC) + timedelta(minutes=10),
+                          max_instances=1, coalesce=True)
     if settings.config.phone.enabled:
         from app.phone.submitter import PhoneSubmitter
 

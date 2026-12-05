@@ -178,7 +178,7 @@ def extract_lot_documents(
         label = f"{f.get('label') or f.get('kind')}"
         if not local or not Path(local).exists():
             docs.append(DocText(label, f.get("name") or f.get("path", "?"), mode="skipped",
-                                note="yuklab olinmagan (hajmi katta yoki xato)"))
+                                note=f.get("note") or "yuklab olinmagan (hajmi katta yoki xato)"))
             continue
         docs.extend(_one_file(Path(local), label, workdir, 0))
 

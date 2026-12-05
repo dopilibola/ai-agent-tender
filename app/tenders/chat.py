@@ -4,7 +4,8 @@ Opening a lot (slow: phone sources take ~30–60 s) runs in the background:
 1. the link is turned into (source, id) — only the five known sites, so no arbitrary URL is ever fetched;
 2. the lot card is read with the source's own `get_lot` (HTTP or the phone's Chrome); a lot the bot already
    keeps (IT lots) brings its downloaded files and its earlier AI analysis;
-3. attachments are downloaded where the source allows it (etender, xarid) and turned into text by
+3. attachments are downloaded where the source allows it (etender, xarid; xarid tanlov through the
+   phone's Chrome, IT lots only) and turned into text by
    app/tenders/documents.py; one scanned PDF is transcribed once by Gemini;
 4. the context (lot facts, items, documents, company profile) is stored in KV `lotchat:<source>-<id>`
    with the conversation, so every question sends the same context plus the last turns.
@@ -189,12 +190,17 @@ class LotChat:
         lot = stored or Lot(source=source, external_id=lot_id)
         if stored is None:
             TenderService._apply(lot, rec, None)
+        if stored is None or (not lot.files and rec.files):  # lots saved before their source listed files
             lot.files = [f.model_dump() for f in rec.files]
-        self._fill_from_catalog(lot, await self._catalog_row(source, lot_id))
+        row = await self._catalog_row(source, lot_id)
+        self._fill_from_catalog(lot, row)
         items = items_from_record(rec)
         files = [dict(f) for f in lot.files or []]
         workdir = self.root / chat_key(source, lot_id)
-        if files and getattr(src, "download", None):
+        if files and getattr(src, "phone_files", False) and stored is None and getattr(row, "kind", None) != "it":
+            for f in files:  # files through the phone are fetched for IT lots only
+                f.setdefault("note", "faqat IT lotlar fayli telefon orqali yuklanadi — lot sahifasidan oling")
+        elif files and getattr(src, "download", None):
             files = await self._download(src, files, workdir)
         docs = await asyncio.to_thread(
             extract_lot_documents, files, workdir / "x", max_chars=self.acfg.max_doc_tokens * 4,

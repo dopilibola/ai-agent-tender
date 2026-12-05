@@ -5,18 +5,23 @@ Endpoints (seen in the site's own requests, checked 27.11.2026, no login, no tok
   GET  https://xarid-api-purchase.uzex.uz/Common/GetCompetition/<id>
 The list is newest first and has only the product category, so — like «taklif so'rovi» — the keyword
 filter runs on the category and cards are opened only for IT-looking categories.
-Attachments are served by xarid-api-trade, which answers only a browser ("Unknown User-Agent"); the bot
-does not pretend to be one, so file names go into the description and the lot page link is the way in.
+Attachments are served by xarid-api-trade, which answers only the site's own page (every request carries a
+token its JavaScript makes). The bot does not imitate that over HTTP: for IT lots it opens the lot page in
+the phone's Chrome and presses the page's own «Faylni yuklab olish» button (DOWNLOAD_JS below); without
+the phone the file names stay in the description and the lot page link is the way in.
 The bot introduces itself by its own name (USER_AGENT below).
 """
 
 from __future__ import annotations
 
+import base64
+import json
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
-from app.tenders.http import PoliteClient
+from app.tenders.http import FileTooLarge, PoliteClient
 from app.tenders.schemas import LotFile, LotRecord, LotSummary
 from app.tenders.timeutil import now_utc, parse_local
 
@@ -29,6 +34,47 @@ LOT_TYPE = "Tanlov"
 OPEN_STATUS = "Опубликован"
 PAGE = 200
 MAX_PAGES = 15
+TZ_HINT = re.compile(r"техн|texnik|тз|\btz\b|задани|topshiriq|топшириқ", re.I)
+CHUNK = 500_000  # base64 characters per DevTools call
+
+FILES_READY_JS = "document.querySelectorAll('.download-file button').length > 0"
+# Press the page's own download button for one file and keep the Blob it builds, instead of letting
+# Chrome save it to the phone's Downloads folder. Returns {size, type} or {err}; the bytes stay in
+# window.__xf_b64 for the reader to fetch in chunks.
+DOWNLOAD_JS = r"""(async () => {
+  if (!window.__xf_cap) {
+    window.__xf_cap = [];
+    const orig = URL.createObjectURL;
+    URL.createObjectURL = function (b) {
+      if (b instanceof Blob) window.__xf_cap.push(b);
+      return orig.call(URL, b);
+    };
+    const click = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function () {
+      if ((this.href || '').startsWith('blob:')) return;  // keep it off the phone's Downloads
+      return click.call(this);
+    };
+  }
+  const name = %(name)s, index = %(index)d, max = %(max)d;
+  const boxes = [...document.querySelectorAll('.download-file')];
+  const box = boxes.find(b => ((b.querySelector('.download-file__info') || {}).textContent || '').includes(name))
+    || boxes[index];
+  const btn = box && box.querySelector('button');
+  if (!btn) return {err: 'fayl tugmasi topilmadi'};
+  const before = window.__xf_cap.length;
+  btn.click();
+  for (let i = 0; i < 90 && window.__xf_cap.length === before; i++) await new Promise(r => setTimeout(r, 500));
+  if (window.__xf_cap.length === before) return {err: 'fayl kelmadi (45 s)'};
+  const blob = window.__xf_cap[window.__xf_cap.length - 1];
+  window.__xf_cap.length = 0;
+  if (blob.size > max) return {err: 'too_big', size: blob.size};
+  window.__xf_b64 = await new Promise(r => {
+    const fr = new FileReader();
+    fr.onload = () => r(String(fr.result).split(',')[1] || '');
+    fr.readAsDataURL(blob);
+  });
+  return {size: blob.size, type: blob.type, len: window.__xf_b64.length};
+})()"""
 
 
 def lot_url(lot_id: int | str) -> str:
@@ -70,6 +116,22 @@ def items(d: dict) -> list[dict]:
     return [i for i in out if i["n"]]
 
 
+def lot_files(d: dict) -> list[LotFile]:
+    """The lot's attachments; `path` starts with the lot id, because the download needs its page."""
+    out = []
+    for i, f in enumerate(d.get("js_files") or []):
+        name = _clean(f.get("custom_name") or f.get("file_name"))
+        if not name or not f.get("file_name"):
+            continue
+        ext = (_clean(f.get("file_ext")) or Path(name).suffix.lstrip(".")).lower() or None
+        out.append(LotFile(
+            kind="tz" if TZ_HINT.search(name) else "additional",
+            label=name, name=name, ext=ext,
+            path=f"{d['id']}/{i}/{_clean(f.get('file_path')).strip('/')}/{_clean(f.get('file_name'))}",
+        ))
+    return out
+
+
 def parse_lot(d: dict) -> LotRecord:
     lines = []
     for x in d.get("js_details") or []:
@@ -106,6 +168,7 @@ def parse_lot(d: dict) -> LotRecord:
         valuation_method="Tanlov (eng yaxshi taklif)",
         platform_status=_clean(d.get("status_name")) or None,
         is_open=_clean(d.get("status_name")) == OPEN_STATUS and (end is None or end > now_utc()),
+        files=lot_files(d),
         raw={"items": items(d), "id": d.get("id")},
     )
 
@@ -114,8 +177,10 @@ class XaridTanlovSource:
     name = "xarid_tanlov"
     title = "xarid.uzex.uz (tanlov)"
     scan_descriptions = False  # open cards only for IT categories
+    phone_files = True  # attachments come through the phone, so only IT lots get them
 
-    def __init__(self, *, delay_s: float = 2.5, client: PoliteClient | None = None):
+    def __init__(self, *, delay_s: float = 2.5, client: PoliteClient | None = None, browser=None):
+        self.browser = browser  # PhoneBrowser, or None: then files cannot be downloaded
         self.http = client or PoliteClient(
             delay_s=delay_s, headers={"User-Agent": USER_AGENT, "Origin": SITE, "Referer": f"{SITE}/"})
 
@@ -151,7 +216,30 @@ class XaridTanlovSource:
         return parse_lot(data)
 
     async def download(self, file: LotFile, dest: Path, *, max_bytes: int) -> int:
-        raise RuntimeError("xarid tanlov fayllari faqat lot sahifasida")  # no files are listed, see above
+        """Open the lot page in the phone's Chrome and take the file its own button gives."""
+        if self.browser is None:
+            raise RuntimeError("xarid tanlov fayllari faqat telefon orqali olinadi (telefon sozlanmagan)")
+        lot_id, index, *_ = file.path.split("/")
+        js = DOWNLOAD_JS % {"name": json.dumps(file.name or ""), "index": int(index), "max": int(max_bytes)}
+        async with self.browser.page(lot_url(lot_id)) as tab:
+            if not await self.browser.wait_for(tab, FILES_READY_JS, limit_s=40):
+                raise RuntimeError("lot sahifasida fayllar ko'rinmadi")
+            res = await tab.eval(js) or {}
+            if res.get("err") == "too_big":
+                raise FileTooLarge(f"{file.name}: {res.get('size')} bayt")
+            if res.get("err"):
+                raise RuntimeError(res["err"])
+            parts = [await tab.eval(f"window.__xf_b64.slice({i}, {i + CHUNK})") for i in range(0, res["len"], CHUNK)]
+            await tab.eval("window.__xf_b64 = null")
+        data = base64.b64decode("".join(parts))
+        if len(data) != res.get("size"):
+            raise RuntimeError(f"fayl to'liq kelmadi: {len(data)} / {res.get('size')} bayt")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(dest.name + ".part")
+        tmp.write_bytes(data)
+        tmp.replace(dest)
+        log.info("xarid_tanlov.file_saved", extra={"lot": lot_id, "file": file.name, "bytes": len(data)})
+        return len(data)
 
     async def aclose(self) -> None:
         await self.http.aclose()

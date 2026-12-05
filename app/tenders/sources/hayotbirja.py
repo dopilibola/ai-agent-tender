@@ -75,8 +75,80 @@ DETAIL_JS = r"""(async () => {
       e => /Тижорат|Коммерч|Tijorat/i.test(e.textContent) && e.textContent.length < 40);
     if (tab) { tab.click(); await sleep(2500); more = document.body.innerText; }
   }
-  return {main, more};
+  // zakalat: a read-only slider on the «Малака …» tab of tenders and selections (its value is not in the text)
+  let dep = null;
+  const qual = [...document.querySelectorAll('div.item span, div.item')].find(
+    e => /^\s*(Малака|Квалификац|Malaka)/i.test(e.textContent) && e.textContent.length < 60);
+  if (qual) {
+    qual.click();
+    for (let i = 0; i < 12 && !document.querySelector('input[name="part_deposit_prc"]'); i++) await sleep(500);
+    const v = n => (document.querySelector(`input[name="${n}"]`) || {}).value || '';
+    if (v('part_deposit_prc')) dep = {type: v('type_deposit'), pct: v('part_deposit_prc')};
+  }
+  return {main, more, dep};
 })()"""
+
+
+# Money to enter a lot (checked on xt-xarid.uz 03.12.2026: the site's calculator, /info/tariffs and lot cards).
+AUCTION_DEPOSIT_PCT = 3.0     # calculator: an auction always blocks 3% of the start price
+FEE_PCT = 0.15                # operator's fee for participants, of the contract sum …
+FEE_MAX_UZS = 14 * 440_000    # … but at most 14 BHM per contract
+
+
+def fee_uzs(cost_uzs: float | None) -> float | None:
+    """The operator's fee at the start price (the most it can be; a lower winning price lowers it)."""
+    return min(cost_uzs * FEE_PCT / 100, FEE_MAX_UZS) if cost_uzs else None
+
+
+def fill_money(rec: LotRecord) -> None:
+    """Deposit of one lot: fixed for auctions, from the card (pledge_percent) for tenders and selections.
+    Other procedures state no deposit publicly → stays None, shown as unknown (never as «no deposit»)."""
+    if rec.lot_type == SECTIONS["reduction"]:
+        rec.pledge_percent = AUCTION_DEPOSIT_PCT
+    if rec.pledge_percent is not None and rec.start_cost:
+        rec.pledge_amount = rec.start_cost * rec.pledge_percent / 100
+
+
+def deposit_pct(card: dict) -> float | None:
+    dep = card.get("dep") or {}
+    if not re.match(r"фоиз|процент|foiz|percent", (dep.get("type") or "").strip(), re.I):
+        return None
+    try:
+        return float(dep.get("pct"))
+    except (TypeError, ValueError):
+        return None
+
+
+def lacks_deposit(card: dict) -> bool:
+    """A tender / selection card saved before the deposit was read."""
+    return "dep" not in card and bool(re.search(r"^(Тендер|Танлаш|Отбор)\s*№", card.get("main") or "", re.M))
+
+
+def advance_sum(text: str) -> float | None:
+    """Advance in so'm: the АВАНС column of the delivery schedules, else the payment schedule's last column,
+    which the site heads «ГАРОВ СУММАСИ» but fills with the advance (equal to АВАНС on lots that show both)."""
+    for head in (r"\tАВАНС\s*$", r"\tГАРОВ СУММАСИ\s*$"):
+        rows, found, on = 0.0, False, False
+        for line in text.split("\n"):
+            if re.search(head, line):
+                on = True
+            elif on and line.count("\t") >= 2 and re.match(r"\s*20\d\d\t", line):
+                rows += parse_money(line.rsplit("\t", 1)[1]) or 0
+                found = True
+            elif line.strip():
+                on = False
+        if found:
+            return rows
+    return None
+
+
+def advance_pct(text: str, total: float | None) -> float | None:
+    """The advance's exact share of `total` (not rounded); None when unknown or over 100 %."""
+    amount = advance_sum(text)
+    if amount is None or not total:
+        return None
+    pct = amount / total * 100
+    return pct if pct <= 100 + 1e-9 else None
 
 
 class RateLimited(RuntimeError):
@@ -169,13 +241,13 @@ def parse_detail(text: str) -> dict[str, Any]:
         elif line == "Позициялар":
             in_positions = True
         elif re.match(r"^Позиция\s*[#№]\d+$", line):
-            cur = {"n": "", "q": None, "u": "", "p": 0}
+            cur = {"n": _value_after(lines, i), "q": None, "u": "", "p": 0}  # auctions: the name is the next line
             out["items"].append(cur)
         elif line in ("Номи :", "Наименование :") and cur is not None and not cur["n"]:
             cur["n"] = _value_after(lines, i)
         elif line in ("Ўлчов бирлиги :", "Единица измерения :") and cur is not None:
             cur["u"] = _value_after(lines, i)
-        elif line in ("Миқдор :", "Товар миқдори :", "Количество :") and cur is not None:
+        elif line in ("Миқдор :", "Товар миқдори :", "Сони :", "Количество :") and cur is not None:
             cur["q"] = parse_money(_value_after(lines, i))
         elif re.search(r"бирлиги учун белгиланган нарх\s*:$", line) and cur is not None:
             cur["p"] = parse_money(_value_after(lines, i)) or 0
@@ -212,7 +284,7 @@ def parse_lot(lot_id: str, d: dict, summary: LotSummary | None = None) -> LotRec
     ] if p).strip()
     title = "; ".join(names)[:300] or info["name"] or (summary.title if summary else "") or f"Lot {lot_id}"
     total = sum((i["p"] or 0) * (i["q"] or 1) for i in items) or None
-    return LotRecord(
+    rec = LotRecord(
         source="hayotbirja", external_id=str(lot_id), url=lot_url(lot_id), title=title,
         description=description,
         deadline_at=summary.deadline_at if summary else None,
@@ -223,8 +295,17 @@ def parse_lot(lot_id: str, d: dict, summary: LotSummary | None = None) -> LotRec
         lot_type=summary.lot_type if summary else None,
         platform_status=status or None,
         is_open=is_open_status(status) if status else True,
+        pledge_percent=deposit_pct(d),
         raw={"items": items},
     )
+    # `more` is the whole page again with the other tab open, so each text is searched on its own
+    pages = (d.get("more") or "", d.get("main") or "")
+    rec.advance_percent = next((a for a in (advance_pct(t, rec.start_cost) for t in pages)
+                                if a is not None), None)
+    if rec.advance_percent is not None:
+        rec.advance_amount = next(a for a in (advance_sum(t) for t in pages) if a is not None)
+    fill_money(rec)
+    return rec
 
 
 class HayotbirjaSource:
@@ -347,7 +428,7 @@ class HayotbirjaSource:
 
     async def get_lot(self, external_id: str) -> LotRecord:
         cached = self.cards.get(external_id)
-        if cached is None:
+        if cached is None or lacks_deposit(cached):
             if self._limited():
                 raise RateLimited("xt-xarid.uz: kutish (429)")
             cached = await self.browser.read(lot_url(external_id), DETAIL_READY_JS, DETAIL_JS, limit_s=PAGE_WAIT_S)

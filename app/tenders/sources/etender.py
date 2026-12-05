@@ -131,6 +131,8 @@ def parse_trade(d: dict[str, Any]) -> LotRecord:
         pledge_percent=pledge_pct,
         pledge_amount=pledge_amount,
         advance_percent=d.get("advance_payment_perc"),
+        advance_amount=d["advance_payment_perc"] * start_cost / 100
+        if d.get("advance_payment_perc") is not None and start_cost else None,
         payment_days=d.get("term_payment_days"),
         execution_days=max(exec_days) if exec_days else None,
         warranty=warranty,

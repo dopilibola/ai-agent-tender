@@ -16,6 +16,7 @@ from app.bot.notifier import split_text
 from app.db.models import LotStatus
 from app.tenders import cards
 from app.tenders.service import TenderService
+from app.tenders.timeutil import as_utc, fmt_local, now_utc, remaining_uz
 
 log = logging.getLogger(__name__)
 router = Router(name="tenders")
@@ -26,6 +27,9 @@ TENDERS_HELP = (
     "va shu yerga yuboradi (❌ YO'Q lotlar faqat kunlik hisobotda). "
     "U <b>hech qachon</b> taklif topshirmaydi, E-IMZO ishlatmaydi va buyurtmachiga yozmaydi.\n\n"
     "/list — ochiq IT lotlar\n"
+    "/idish — bir martalik idish lotlari\n"
+    "/qatnashaman — qatnashayotgan tenderlarim (bosqichlar bo'yicha); "
+    "/qatnashaman &lt;lot havolasi&gt; — ro'yxatga qo'shish\n"
     "/lot &lt;raqam&gt; — to'liq ma'lumot\n"
     "/bid &lt;raqam&gt; — qatnashamiz (eslatmalar yoqiladi)\n"
     "/ignore &lt;raqam&gt; — kerak emas\n"
@@ -58,6 +62,72 @@ async def _send_list(message: Message, svc: TenderService, *, bidding_only: bool
     await _reply_long(message, "\n".join(lines))
 
 
+async def _send_dishes(message: Message, svc: TenderService) -> None:
+    lots = await svc.dish_lots()
+    if not lots:
+        await message.answer("🥤 Hozircha ochiq bir martalik idish loti yo'q. Yangisi chiqsa, o'zim yuboraman.")
+        return
+    lines = [f"🥤 <b>Bir martalik idishlar — ochiq lotlar: {len(lots)}</b>"]
+    for r in lots[:40]:
+        when = f" · ⏰ {fmt_local(r.deadline_at)}" if r.deadline_at else ""
+        lines.append(f"• {cards.lot_link(r)} {cards.esc(cards.short(r.dish_title, 90))} — "
+                     f"{cards.money_uzs(r.start_cost, r.currency)}{when}")
+    await _reply_long(message, "\n".join(lines))
+
+
+async def _send_board(message: Message, svc: TenderService) -> None:
+    from app.tenders.board import OPEN_STAGES, STAGES
+
+    items = await svc.board.items()
+    if not items:
+        await message.answer("📋 «Qatnashaman» ro'yxati bo'sh. Lot qo'shish: /qatnashaman &lt;lot havolasi&gt;, "
+                             "lot kartasidagi «📌 Qatnashamiz» yoki saytdagi «Qatnashaman» tugmasi.")
+        return
+    now = now_utc()
+    lines = [f"📋 <b>Qatnashaman — {sum(1 for i in items if i.stage in OPEN_STAGES)} ta lot jarayonda</b>"]
+    for st in STAGES:
+        group = [i for i in items if i.stage == st.key]
+        if not group or (st.done and st.key != "won"):
+            continue
+        lines.append(f"\n<b>{cards.esc(st.label)}</b> ({len(group)})")
+        for i in group[:25]:
+            when = (f" · ⏰ {fmt_local(i.deadline_at)} ({remaining_uz(i.deadline_at, now)})"
+                    if i.deadline_at and as_utc(i.deadline_at) > now and not st.done else "")
+            link = f'<a href="{cards.esc(i.url)}">{cards.esc(i.external_id)}</a>' if i.url else cards.esc(i.external_id)
+            lines.append(f"• {link} {cards.esc(cards.short(i.title, 80))} — "
+                         f"{cards.money_uzs(i.start_cost, i.currency)}{when}")
+    lost = sum(1 for i in items if i.stage in ("lost", "dropped"))
+    if lost:
+        lines.append(f"\n❌/🚫 Yutqazilgan va qatnashilmagan: {lost} ta (saytda ko'rinadi)")
+    lines.append("\nBosqichni saytdagi «Qatnashaman» sahifasida o'zgartiring.")
+    await _reply_long(message, "\n".join(lines))
+
+
+@router.message(Command("qatnashaman"))
+async def cmd_board(message: Message, command: CommandObject, tender_service: TenderService) -> None:
+    from app.tenders.board import BoardError, stage_label
+
+    if not command.args:
+        await _send_board(message, tender_service)
+        return
+    await message.answer("⏳ Lot o'qilmoqda…")
+    try:
+        item, created = await tender_service.board.add(command.args.split()[0])
+    except BoardError as e:
+        await message.answer(f"❌ {cards.esc(str(e))}")
+        return
+    if created:
+        await message.answer(f"📋 Lot {cards.esc(item.external_id)} «Qatnashaman» ro'yxatiga qo'shildi: "
+                             f"{cards.esc(cards.short(item.title, 120))}")
+    else:
+        await message.answer(f"📋 Lot {cards.esc(item.external_id)} ro'yxatda bor: {cards.esc(stage_label(item.stage))}")
+
+
+@router.message(Command("idish"))
+async def cmd_dishes(message: Message, tender_service: TenderService) -> None:
+    await _send_dishes(message, tender_service)
+
+
 # ── Menu ────────────────────────────────────────────────────────────────────
 @router.message(F.text == TENDERS_BTN)
 @router.message(Command("tenders"))
@@ -72,9 +142,12 @@ async def menu_click(cb: CallbackQuery, callback_data: cards.TenderMenu, tender_
     if action == "open":
         await cb.answer()
         await _send_list(msg, tender_service, bidding_only=False)
+    elif action == "dishes":
+        await cb.answer()
+        await _send_dishes(msg, tender_service)
     elif action == "bidding":
         await cb.answer()
-        await _send_list(msg, tender_service, bidding_only=True)
+        await _send_board(msg, tender_service)
     elif action == "status":
         await cb.answer()
         await msg.answer(await tender_service.status_text())
@@ -126,7 +199,7 @@ async def _set(message: Message, command: CommandObject, svc: TenderService, sta
         await message.answer(f"Foydalanish: /{command.command} 524524")
         return
     ref = command.args.split()[0]
-    lot = await svc.set_status(ref, status)
+    lot = await svc.mark(ref, status)
     if lot is None:
         await message.answer(f"«{cards.esc(ref)}» raqamli lot bazada yo'q. /list")
         return
@@ -177,7 +250,7 @@ async def lot_click(cb: CallbackQuery, callback_data: cards.TenderAction, tender
         await _reply_long(cb.message, text, reply_markup=cards.lot_keyboard(lot) if lot else None)
         return
     status = {"bid": LotStatus.BIDDING, "ignore": LotStatus.IGNORED, "unbid": LotStatus.NOTIFIED}[action]
-    lot = await tender_service.set_status(lot_id, status)
+    lot = await tender_service.mark(lot_id, status)
     if lot is None:
         await cb.answer("Lot topilmadi", show_alert=True)
         return

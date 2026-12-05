@@ -49,7 +49,8 @@ class LotRecord(LotSummary):
     published_at: datetime | None = None
     pledge_percent: float | None = None
     pledge_amount: float | None = None
-    advance_percent: float | None = None
+    advance_percent: float | None = None  # exact (not rounded), so the sum can be shown to the so'm
+    advance_amount: float | None = None  # the advance as the site states it, in the lot's currency
     payment_days: int | None = None
     execution_days: int | None = None
     warranty: str | None = None

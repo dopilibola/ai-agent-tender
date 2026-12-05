@@ -83,11 +83,12 @@ def lot_facts(lot: Lot) -> dict:
         "boshlangich_narx": f"{cards.money_uzs(lot.start_cost, lot.currency)}"
         + (f" (≈ ${cost_usd:,.0f})" if cost_usd else ""),
         "zakalat": (
-            f"{lot.pledge_percent:g}% = {cards.money_uzs(lot.pledge_amount, lot.currency)}"
+            f"{cards.pct_text(lot.pledge_percent)} = {cards.money_exact(lot.pledge_amount or 0, lot.currency)}"
             + (f" (≈ ${pledge_usd:,.0f})" if pledge_usd else "")
             if lot.pledge_percent else "talab qilinmaydi"
         ),
-        "avans_foiz": lot.advance_percent,
+        "avans": cards.lot_advance(lot),
+        "kiritiladigan_pul": cards.lot_entry_money(lot),
         "tolov_muddati_kun": lot.payment_days,
         "ish_muddati_kun": lot.execution_days,
         "kafolat_muddati": lot.warranty,

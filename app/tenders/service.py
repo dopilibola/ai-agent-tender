@@ -9,6 +9,7 @@ import asyncio
 import copy
 import hashlib
 import logging
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -22,6 +23,7 @@ from app.config import Settings
 from app.db.models import KV, Lot, LotStatus, SeenLot
 from app.tenders import cards
 from app.tenders.catalog import KV_PREFIX, CatalogRow, classify
+from app.tenders.disposables import title_matches
 from app.tenders.filters import KeywordFilter, MatchResult, is_it_lot
 from app.tenders.http import FileTooLarge
 from app.tenders.schemas import LotFile, LotRecord, LotSummary
@@ -29,6 +31,9 @@ from app.tenders.sources.base import TenderSource
 from app.tenders.timeutil import as_utc, fmt_local, now_utc, remaining_uz, subtract_workdays
 
 log = logging.getLogger(__name__)
+
+KV_DISHES_SENT = "dish_lots_sent"
+MAX_DISHES_PER_RUN = 10  # Telegram is not flooded by the first run; the rest follow 20 minutes later
 
 ACTIVE = (LotStatus.NEW, LotStatus.NOTIFIED, LotStatus.BIDDING)
 
@@ -91,11 +96,15 @@ class TenderService:
         self.analyzer = analyzer
         self.filter = KeywordFilter(self.cfg)
         self._scan_lock = asyncio.Lock()
+        self._dish_lock = asyncio.Lock()
         # Parsed «Barcha tenderlar» listing; only _save_catalog writes it, so that bumps the version.
         self._catalog_cache: tuple[list[CatalogRow], dict[str, datetime]] | None = None
         self.catalog_version = 0
         self.next_scan_at: Callable[[], datetime | None] = lambda: None
         self.prices = None  # PriceWatch (Uzum price check), set in main.py
+        from app.tenders.board import Board
+
+        self.board = Board(sessionmaker, self)  # 📋 «Qatnashaman» board
 
     @property
     def scanning(self) -> bool:
@@ -116,6 +125,9 @@ class TenderService:
                 await self._health_ok(source, stats)
                 log.info("tenders.scan_ok", extra={"source": name, **stats.__dict__})
             await self.send_pending(now)
+            await self.notify_dishes(now)
+            if self.prices is not None:  # a new listing empties the page caches: build them before a visitor comes
+                await self.prices.warm()
             await self.analyze_backlog(now)
             return results
 
@@ -295,6 +307,62 @@ class TenderService:
         rows, at = self._catalog_cache
         return [copy.copy(r) for r in rows], dict(at)
 
+    # ── «Bir martalik idishlar» (disposable tableware) ───────────────────────
+    async def dish_lots(self, now: datetime | None = None) -> list[CatalogRow]:
+        """Open supply lots for disposable tableware, nearest deadline first: by name or by the card's items."""
+        now = now or now_utc()
+        rows, _ = await self.catalog()
+        infos: dict = {}
+        if self.prices is not None:
+            try:
+                infos = await self.prices.lot_infos()
+            except Exception:
+                log.exception("tenders.dish_infos_failed")
+        out = []
+        for r in rows:
+            if r.deadline_at and as_utc(r.deadline_at) <= now:
+                continue
+            self.mark_dish(r, infos.get(r.id) or {})
+            if r.dish:
+                info = infos.get(r.id) or {}
+                r.pledge_pct, r.pledge_uzs = info.get("pledge_pct"), info.get("pledge_uzs")
+                r.pledge_unknown, r.fee = bool(info.get("pledge_unknown")), info.get("fee")
+                r.advance_pct, r.advance_uzs = info.get("advance_pct"), info.get("advance_uzs")
+                out.append(r)
+        return sorted(out, key=lambda r: (r.deadline_at is None, as_utc(r.deadline_at) or now))
+
+    @staticmethod
+    def mark_dish(r: CatalogRow, info: dict) -> None:
+        names = info.get("dish_names") or []
+        r.dish = r.kind == "goods" and (bool(names) or (not r.is_category and title_matches(r.title)))
+        r.dish_names = "; ".join(names) if r.dish else ""
+
+    async def notify_dishes(self, now: datetime | None = None) -> int:
+        """Announce every disposable-tableware lot in Telegram exactly once."""
+        now = now or now_utc()
+        sent = 0
+        async with self._dish_lock:
+            try:
+                lots = await self.dish_lots(now)
+                async with self.sessionmaker() as s:
+                    kv = await s.get(KV, KV_DISHES_SENT)
+                    done = dict(kv.value or {}) if kv else {}
+                for r in [r for r in lots if r.id not in done][:MAX_DISHES_PER_RUN]:
+                    await self._send(cards.dish_card(r, now), cards.link_keyboard(r.url))
+                    done[r.id] = now.isoformat()
+                    sent += 1
+                    old = (now - timedelta(days=180)).isoformat()
+                    async with self.sessionmaker() as s:
+                        kv = await s.get(KV, KV_DISHES_SENT)
+                        if kv is None:
+                            kv = KV(key=KV_DISHES_SENT, value={})
+                            s.add(kv)
+                        kv.value = {k: v for k, v in done.items() if v > old}
+                        await s.commit()
+            except Exception:  # never breaks the scan; unsent lots are tried again next time
+                log.exception("tenders.dish_notify_failed")
+        return sent
+
     async def _mark_checked(self, seen_id: int) -> None:
         async with self.sessionmaker() as s:
             seen = await s.get(SeenLot, seen_id)
@@ -366,11 +434,15 @@ class TenderService:
             if lot is None:
                 return
             files = [dict(f) for f in lot.files or []]
+            kinds = Counter(f.get("kind") for f in files)
             for f in files:
                 if f.get("local") and Path(f["local"]).exists():  # noqa: ASYNC240 - tiny stat
                     continue
                 ext = (f.get("ext") or Path(f.get("name") or f["path"]).suffix.lstrip(".") or "bin").lower()
-                dest = self.lot_dir(lot) / f"{f['kind']}.{ext}"
+                # several files of one kind (xarid tanlov) must not overwrite each other
+                stem = f["kind"] if kinds[f.get("kind")] == 1 else \
+                    f"{f['kind']}-{hashlib.sha1(str(f['path']).encode()).hexdigest()[:8]}"
+                dest = self.lot_dir(lot) / f"{stem}.{ext}"
                 try:
                     await source.download(
                         LotFile.model_validate(f), dest, max_bytes=int(self.cfg.max_file_mb * 1024 * 1024)
@@ -576,6 +648,16 @@ class TenderService:
                 lot.reminders_sent = []
             await s.commit()
             return lot
+
+    async def mark(self, ref: str | int, status: LotStatus) -> Lot | None:
+        """«Qatnashamiz» / «Qatnashmaymiz» / «Kerak emas» from a person: the status, and the board in step."""
+        lot = await self.set_status(ref, status)
+        if lot is not None:
+            try:
+                await self.board.on_lot_status(lot, status)
+            except Exception:  # the status is what matters; the board is a view of it
+                log.exception("board.sync_failed", extra={"lot": lot.external_id})
+        return lot
 
     async def open_lots(self, now: datetime | None = None, *, bidding_only: bool = False) -> list[Lot]:
         now = now or now_utc()

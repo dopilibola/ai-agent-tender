@@ -202,3 +202,60 @@ async def test_hayotbirja_backoff_survives_a_restart(tmp_path):
     with pytest.raises(ValueError):
         await again.list_open()  # no list kept in memory yet, and the site is not asked
     assert again.calls == []
+
+
+# ── Hayot birja: money to enter a lot ───────────────────────────────────────
+def _summary(section, cost):
+    return hb.LotSummary(source="hayotbirja", external_id="1", url="u", title="t", start_cost=cost,
+                         lot_type=hb.SECTIONS[section])
+
+
+def test_hayotbirja_deposit_and_fee():
+    auc = hb.parse_lot("1", load("hayotbirja/detail_reduction.json"), _summary("reduction", 100e6))
+    assert (auc.pledge_percent, auc.pledge_amount) == (3, 3e6)  # as the site's calculator says
+    sel = load("hayotbirja/detail_selection.json")
+    assert hb.lacks_deposit(sel)  # read before the deposit was: opened once more
+    sel["dep"] = {"type": "фоиз", "pct": "1"}
+    rec = hb.parse_lot("2", sel, _summary("selection", 180e6))
+    assert not hb.lacks_deposit(sel) and (rec.pledge_percent, rec.pledge_amount, rec.advance_percent) == (1, 1.8e6, 0)
+    ten = {**load("hayotbirja/detail_tender.json"), "dep": {"type": "фоиз", "pct": "0.1"}}
+    rec = hb.parse_lot("3", ten, _summary("tender", 4.32e9))
+    assert (rec.pledge_percent, rec.advance_percent) == (0.1, 15)
+    assert round(rec.pledge_amount) == 4_320_000
+    rp = hb.parse_lot("4", load("hayotbirja/detail_request_proposals.json"), _summary("request_proposals", 9.8e6))
+    assert rp.pledge_percent is None and rp.pledge_amount is None  # unknown, not zero
+    assert not hb.lacks_deposit(load("hayotbirja/detail_reduction.json"))
+    assert hb.fee_uzs(100e6) == 150_000 and hb.fee_uzs(100e9) == 6_160_000 and hb.fee_uzs(None) is None
+    assert hb.deposit_pct({"dep": {"type": "сумма", "pct": "1"}}) is None
+
+
+async def test_hayotbirja_money_on_the_site(settings, sessionmaker):
+    from app.db.models import KV
+    from app.tenders.prices import KV_ITEMS, PriceWatch, details_from_record
+    from app.tenders.service import TenderService
+    from app.web.tables import _cat_pledge_cell
+
+    svc = TenderService(settings, sessionmaker, {}, None)
+    pw = svc.prices = PriceWatch(settings, sessionmaker, svc)
+    auc = hb.parse_lot("1", load("hayotbirja/detail_reduction.json"), _summary("reduction", 100e6))
+    rp = hb.parse_lot("4", load("hayotbirja/detail_request_proposals.json"), _summary("request_proposals", 9.8e6))
+    async with sessionmaker() as s:
+        for i, rec in (("1", auc), ("4", rp)):
+            s.add(KV(key=f"{KV_ITEMS}hayotbirja-{i}", value={"cur": "UZS", "items": [], "d": details_from_record(rec)}))
+        await s.commit()
+    infos = await pw.lot_infos()
+    assert infos["hayotbirja-1"]["pledge_uzs"] == 3e6 and infos["hayotbirja-1"]["fee"] == 150_000
+    assert infos["hayotbirja-4"]["pledge_uzs"] is None and infos["hayotbirja-4"]["pledge_unknown"]
+    from app.tenders.catalog import CatalogRow
+    row = CatalogRow.from_summary(_summary("request_proposals", 9.8e6), "goods")
+    row.pledge_unknown = True
+    assert "noma" in _cat_pledge_cell(row)
+    row.pledge_unknown, row.pledge_uzs, row.pledge_pct, row.fee = False, 3e6, 3.0, 150_000
+    cell = _cat_pledge_cell(row)
+    assert "3 000 000 so&#x27;m" in cell and "komissiya 150 000" in cell and "= 3 150 000 so&#x27;m" in cell
+
+
+def test_hayotbirja_auction_with_open_positions():
+    info = hb.parse_detail("Позициялар\nПозиция #1\nМих \nЎлчов бирлиги :\nкг\nСони :\n6 кг\nБошланғич нарх :\nUZS\n"
+                           "Позиция #2\nНоми :\nСувоқ")
+    assert [(i["n"], i["q"], i["u"]) for i in info["items"]] == [("Мих", 6, "кг"), ("Сувоқ", None, "")]

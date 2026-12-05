@@ -33,7 +33,7 @@ from app.tenders.filters import is_it_lot
 from app.tenders.prices import LotPrices, group_by_lot
 from app.tenders.service import ACTIVE, TenderService
 from app.tenders.timeutil import TASHKENT, as_utc, now_utc
-from app.web import tables, views, xlsx
+from app.web import board_view, tables, views, xlsx
 from app.web.auth import COOKIE, SESSION_TTL_S, Auth
 
 FLASH = "fh_flash"
@@ -259,7 +259,9 @@ async def lot_detail(request: web.Request) -> web.Response:
         used = await d.tenders.deposit_used_usd(s, exclude_id=lot.id) if d.tenders else 0.0
     limit = d.tenders.limit_usd if d.tenders else 0.0
     ctx = _ctx(request)
-    return _page(request, ctx, views.lot_page(ctx, lot, used_usd=used, limit_usd=limit))
+    item = await d.tenders.board.find(lot.source, lot.external_id) if d.tenders else None
+    return _page(request, ctx, views.lot_page(ctx, lot, used_usd=used, limit_usd=limit,
+                                              board_stage=item.stage if item else None))
 
 
 # ── Freelance ───────────────────────────────────────────────────────────────
@@ -388,8 +390,9 @@ def _set_lot_infos(infos: dict, rows: list) -> None:
     for r in rows:
         info = infos.get(r.lot.id) or {}
         r.lot.pledge_pct, r.lot.pledge_uzs = info.get("pledge_pct"), info.get("pledge_uzs")
+        r.lot.pledge_unknown, r.lot.fee = bool(info.get("pledge_unknown")), info.get("fee")
         r.lot.ai_verdict, r.lot.win = info.get("ai_verdict") or "", info.get("win")
-        r.lot.advance_pct = info.get("advance_pct")
+        r.lot.advance_pct, r.lot.advance_uzs = info.get("advance_pct"), info.get("advance_uzs")
 
 
 async def _fill_lot_infos(pw, rows: list) -> None:
@@ -449,7 +452,7 @@ def _chip_filters(request: web.Request, rows: list, getters: dict, extra: dict |
 async def _query_catalog(request: web.Request) -> tuple[list, dict]:
     d = request.app[DEPS]
     kind = request.query.get("k", "goods")
-    kind = kind if kind in ("goods", "service") else "goods"  # IT lots live on «IT tenderlar» (/lots)
+    kind = kind if kind in ("goods", "service", "dish") else "goods"  # IT lots live on «IT tenderlar» (/lots)
     src = request.query.get("src", "")
     src = src if src in tc.SOURCE_SITE else ""
     region = request.query.get("r", "").strip()[:128]
@@ -473,8 +476,10 @@ async def _query_catalog(request: web.Request) -> tuple[list, dict]:
         r.uzs = r.start_cost if r.currency == "UZS" else (r.usd * rate if r.usd is not None and rate else None)
         info = infos.get(r.id) or {}
         r.pledge_pct, r.pledge_uzs = info.get("pledge_pct"), info.get("pledge_uzs")
+        r.pledge_unknown, r.fee = bool(info.get("pledge_unknown")), info.get("fee")
         r.ai_verdict, r.win = info.get("ai_verdict") or "", info.get("win")
-        r.advance_pct = info.get("advance_pct")
+        r.advance_pct, r.advance_uzs = info.get("advance_pct"), info.get("advance_uzs")
+        d.tenders.mark_dish(r, info)
     regions = sorted({r.customer_region for r in live if r.customer_region})
     if src:
         live = [r for r in live if r.source == src]
@@ -482,10 +487,13 @@ async def _query_catalog(request: web.Request) -> tuple[list, dict]:
         live = [r for r in live if r.customer_region == region]
     if q:
         ql = q.lower()
-        live = [r for r in live if ql in r.title.lower() or ql in (r.customer_name or "").lower()
+        live = [r for r in live if ql in r.title.lower() or ql in r.dish_names.lower() or ql in (r.customer_name or "").lower()
                 or ql in r.external_id or ql in (r.customer_region or "").lower()]
     live = tables.apply_num_filters(live, nf, lambda r: r.usd, lambda r: None, lambda r: None)
-    in_kind = [r for r in live if r.kind == kind]
+    def is_kind(r, k: str) -> bool:
+        return r.dish if k == "dish" else r.kind == k
+
+    in_kind = [r for r in live if is_kind(r, kind)]
     shown, bands, keep = _chip_filters(request, in_kind, {"sm": lambda r: r.uzs, "zk": lambda r: r.pledge_uzs,
                                                           "av": lambda r: r.advance_pct},
                                        {"y": lambda r: r.direction in yset} if yset else None)
@@ -493,7 +501,7 @@ async def _query_catalog(request: web.Request) -> tuple[list, dict]:
     for r in in_kind:
         if keep(r, "y"):
             dir_counts[r.direction] = dir_counts.get(r.direction, 0) + 1
-    counts = {k: sum(r.kind == k and keep(r) for r in live) for k in ("goods", "service", "it")}
+    counts = {k: sum(is_kind(r, k) and keep(r) for r in live) for k in ("goods", "dish", "service", "it")}
     shown = tables.sort_rows(shown, tables.CATALOG_COLS, sort, direction)
     next_scan = d.tenders.next_scan_at() if d.tenders else None
     return shown, {"kind": kind, "q": q, "src": src, "region": region, "regions": regions, "counts": counts,
@@ -530,7 +538,7 @@ async def catalog_index(request: web.Request) -> web.Response:
 
 async def catalog_xlsx(request: web.Request) -> web.Response:
     rows, p = await _query_catalog(request)
-    names = {"goods": "tovar_tenderlar", "service": "xizmat_tenderlar", "it": "it_tenderlar"}
+    names = {"goods": "tovar_tenderlar", "service": "xizmat_tenderlar", "dish": "bir_martalik_idishlar", "it": "it_tenderlar"}
     name = names.get(p["kind"], "barcha_tenderlar")
     return _xlsx_response(name, "Tenderlar", rows, tables.CATALOG_COLS)
 
@@ -615,8 +623,10 @@ async def prices_lot(request: web.Request) -> web.Response:
         raise web.HTTPNotFound(text="Bunday ochiq tovar loti yo'q (yoki lot yopilgan).")
     detail = await pw.lot_detail(lp.lot)
     ai, busy = await pw.ai_summary(lp, detail)
+    item = await d.tenders.board.find(lp.lot.source, lp.lot.external_id)
     return _page(request, ctx, views.price_lot_page(ctx, lp, big=d.settings.config.tenders.prices.big_ratio,
-                                                    detail=detail, ai=ai, ai_busy=busy))
+                                                    detail=detail, ai=ai, ai_busy=busy,
+                                                    board_stage=item.stage if item else None))
 
 
 async def prices_lot_ai(request: web.Request) -> web.Response:
@@ -827,7 +837,7 @@ async def lot_action(request: web.Request) -> web.Response:
     if d.tenders is None or action not in LOT_ACTIONS:
         raise web.HTTPNotFound()
     status, label = LOT_ACTIONS[action]
-    lot = await d.tenders.set_status(int(request.match_info["id"]), status)
+    lot = await d.tenders.mark(int(request.match_info["id"]), status)
     if lot is None:
         raise web.HTTPNotFound()
     log.info("web.lot_action", extra={"lot": lot.external_id, "action": action})
@@ -864,7 +874,7 @@ async def lots_bulk(request: web.Request) -> web.Response:
     status, label = LOT_ACTIONS[action]
     done = []
     for raw in form.getall("ids", [])[:500]:
-        if str(raw).isdigit() and (lot := await d.tenders.set_status(int(raw), status)) is not None:
+        if str(raw).isdigit() and (lot := await d.tenders.mark(int(raw), status)) is not None:
             done.append(lot.external_id)
     log.info("web.lots_bulk", extra={"action": action, "count": len(done)})
     if done:
@@ -904,6 +914,72 @@ async def app_js(_: web.Request) -> web.Response:
                         headers={"Cache-Control": "public, max-age=31536000, immutable"})
 
 
+# ── 📋 «Qatnashaman» board ─────────────────────────────────────────────────
+def _board(d: Deps):
+    board = getattr(d.tenders, "board", None) if d.tenders else None
+    if board is None:
+        raise web.HTTPNotFound(text="Tenderlar o'chirilgan.")
+    return board
+
+
+async def board_index(request: web.Request) -> web.Response:
+    d = request.app[DEPS]
+    ctx = _ctx(request)
+    return _page(request, ctx, board_view.board_page(ctx, await _board(d).items()))
+
+
+async def board_add(request: web.Request) -> web.Response:
+    from app.tenders.board import BoardError, stage_label
+
+    d, back = await _require_owner(request)
+    form = await request.post()
+    ref = str(form.get("ref") or "").strip()[:300]
+    to = back if form.get("back") else f"{d.base}/board"
+    try:
+        item, created = await _board(d).add(ref)
+    except BoardError as e:
+        raise _flash_redirect(to, str(e)) from None
+    if not created:
+        raise _flash_redirect(to, f"Lot {item.external_id} ro'yxatda bor: {stage_label(item.stage)}")
+    await _notify(d, f"🌐 Saytdan: 📋 lot <b>{views.h(item.external_id)}</b> «Qatnashaman» ro'yxatiga qo'shildi")
+    raise _flash_redirect(to if form.get("back") else f"{d.base}/board#b{item.id}",
+                          f"Lot {item.external_id} «Qatnashaman» ro'yxatiga qo'shildi")
+
+
+async def board_item_action(request: web.Request) -> web.Response:
+    from app.tenders.board import BoardError, stage_label
+
+    d, back = await _require_owner(request)
+    form = await request.post()
+    board, action = _board(d), request.match_info["action"]
+    item_id = int(request.match_info["id"])
+    is_fetch = request.headers.get("X-Requested-With") == "fetch"  # drag and drop on the board page
+    try:
+        if action == "stage":
+            item = await board.set_stage(item_id, str(form.get("stage") or ""))
+            msg = item and f"Lot {item.external_id} → {stage_label(item.stage)}"
+        elif action == "note":
+            item = await board.set_note(item_id, str(form.get("note") or ""))
+            msg = item and f"Lot {item.external_id}: izoh saqlandi"
+        elif action == "remove":
+            item = await board.remove(item_id)
+            msg = item and f"Lot {item.external_id} ro'yxatdan olib tashlandi"
+        else:
+            raise web.HTTPNotFound()
+    except BoardError as e:
+        if is_fetch:
+            return web.json_response({"ok": False, "error": str(e)}, status=400)
+        raise _flash_redirect(back, str(e)) from None
+    if item is None:
+        raise web.HTTPNotFound()
+    log.info("web.board", extra={"lot": item.external_id, "action": action, "stage": item.stage})
+    if action == "stage":
+        await _notify(d, f"🌐 Saytdan: lot <b>{views.h(item.external_id)}</b> — {views.h(stage_label(item.stage))}")
+    if is_fetch:
+        return web.json_response({"ok": True, "stage": item.stage, "message": msg})
+    raise _flash_redirect(back if action != "remove" else f"{d.base}/board", msg)
+
+
 async def healthz(_: web.Request) -> web.Response:
     return web.json_response({"ok": True})
 
@@ -932,6 +1008,9 @@ def build_app(settings: Settings, sessionmaker: async_sessionmaker, *, tenders: 
     app.router.add_get(f"{b}/all/uzum/lot/{{id}}", prices_lot)
     app.router.add_post(f"{b}/all/uzum/lot/{{id}}/ai", prices_lot_ai)
     app.router.add_get(f"{b}/lots", tenders_index)
+    app.router.add_get(f"{b}/board", board_index)
+    app.router.add_post(f"{b}/board/add", board_add)
+    app.router.add_post(f"{b}/board/{{id:\\d+}}/{{action}}", board_item_action)
     app.router.add_get(f"{b}/lots.xlsx", tenders_xlsx)
     app.router.add_post(f"{b}/lots/bulk", lots_bulk)
     app.router.add_post(f"{b}/jobs/bulk", jobs_bulk)

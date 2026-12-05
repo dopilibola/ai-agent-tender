@@ -22,6 +22,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 
+from app.tenders.disposables import title_matches
 from app.tenders.filters import KeywordFilter, compile_term, normalize
 from app.tenders.schemas import LotSummary
 
@@ -78,7 +79,7 @@ def classify(row: LotSummary, kf: KeywordFilter | None = None) -> str:
         return "it"
     if row.title_is_category:  # xarid: classifier category
         return "service" if text.startswith(SERVICE_CATEGORY_STARTS) else "goods"
-    if _any(_SUPPLY, text):
+    if _any(_SUPPLY, text) or title_matches(row.title):
         return "goods"
     if _any(_SERVICE, text):
         return "service"
@@ -107,14 +108,23 @@ class CatalogRow:
     # Filled when shown, from the goods lot card and its AI summary (app/tenders/prices.py); not stored.
     pledge_pct: float | None = None
     pledge_uzs: float | None = None  # None = card not read yet; 0 = no deposit
+    pledge_unknown: bool = False  # the card is read but states no deposit (Hayot birja)
+    fee: float | None = None  # operator's fee, so'm (Hayot birja)
     advance_pct: float | None = None  # avans %, from the card; None = unknown
+    advance_uzs: float | None = None  # the advance in so'm, exact
     ai_verdict: str = ""
     win: list[int] | None = None
+    dish: bool = False  # «Bir martalik idishlar» (app/tenders/disposables.py)
+    dish_names: str = ""  # the matching items, shown instead of a bare xarid category
 
     # tables.Col / table_html expect an `id`; catalog rows are not DB rows.
     @property
     def id(self) -> str:
         return f"{self.source}-{self.external_id}"
+
+    @property
+    def dish_title(self) -> str:
+        return self.dish_names if self.is_category and self.dish_names else self.title
 
     def to_json(self) -> dict:
         return {"s": self.source, "i": self.external_id, "u": self.url, "t": self.title, "k": self.kind,

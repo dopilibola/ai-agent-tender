@@ -110,7 +110,9 @@ def parse_lot(d: dict) -> LotRecord:
         customer_tin=d.get("customerInn"),
         customer_region=_clean(d.get("territorialName") or d.get("address")) or None,
         lot_type=LOT_TYPE,
-        advance_percent=round(advance / start_cost * 100, 1) if advance and start_cost else None,
+        # the site states the advance as a sum: keep it, and the exact share of the start price
+        advance_percent=advance / start_cost * 100 if advance is not None and start_cost else None,
+        advance_amount=advance if advance is not None and start_cost else None,
         valuation_method="Eng past narx (taklif so'rovi)",
         price_weight=100.0,
         tech_weight=0.0,

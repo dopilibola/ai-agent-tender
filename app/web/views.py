@@ -309,7 +309,10 @@ _ICON = {
     "next": '<path d="M5 12h14M13 6l6 6-6 6"/>',
     "prev": '<path d="M19 12H5M11 6l-6 6 6 6"/>',
     "alert": '<circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.5v.01"/>',
+    "cup": '<path d="M6 8h12l-1.4 12.5H7.4zM5 8V5.5h14V8M13 5.5 14.5 2"/>',
     "ext": '<path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
+    "board": '<rect x="3" y="4" width="5" height="16" rx="1.5"/><rect x="10" y="4" width="5" height="11" rx="1.5"/>'
+             '<rect x="17" y="4" width="4" height="7" rx="1.5"/>',
 }
 
 
@@ -321,7 +324,9 @@ def layout(ctx: Ctx, active: str, body: str, *, title: str = "", flash: str = ""
            sub: str = "", tools: str = "") -> str:
     tabs = [("", "orders", ctx.url("/"), "orders", "Bosh sahifa"),
             ("Davlat tenderlari", "tenders", ctx.url("/lots"), "tenders", "IT tenderlar"),
+            ("", "board", ctx.url("/board"), "board", "Qatnashaman"),
             ("", "goods", ctx.url("/all"), "goods", "Tovar va xizmat"),
+            ("", "dish", ctx.url("/all", k="dish"), "cup", "Bir martalik idishlar"),
             ("", "uzum", ctx.url("/all/uzum"), "cart", "Uzum narxlari"),
             ("", "chat", ctx.url("/chat"), "bot", "AI chat"),
             ("Frilans", "jobs", ctx.url("/jobs"), "jobs", "Frilans ishlar"),
@@ -489,6 +494,14 @@ def _price(lot: Lot) -> str:
     return h(tc.money_uzs(lot.start_cost, lot.currency) + usd)
 
 
+def _board_link(ctx: Ctx, stage: str | None) -> str:
+    if not stage:
+        return ""
+    from app.tenders.board import stage_label
+
+    return f'<a class="btn ghost" href="{h(ctx.url("/board"))}">{icon("board")}{h(stage_label(stage))}</a>'
+
+
 def lot_actions(ctx: Ctx, lot: Lot) -> str:
     if not ctx.admin:
         return ""
@@ -567,7 +580,7 @@ def _nf_query(nf: dict) -> dict:
     return {k: f"{v:g}" for k, v in nf.items() if v is not None}
 
 
-def lot_page(ctx: Ctx, lot: Lot, *, used_usd: float, limit_usd: float) -> str:
+def lot_page(ctx: Ctx, lot: Lot, *, used_usd: float, limit_usd: float, board_stage: str | None = None) -> str:
     now = now_utc()
     a = lot.analysis or {}
     rows: list[tuple[str, str]] = [
@@ -576,7 +589,7 @@ def lot_page(ctx: Ctx, lot: Lot, *, used_usd: float, limit_usd: float) -> str:
         ("Buyurtmachi", h(lot.customer_name or tc.UNKNOWN_CUSTOMER)),
         ("INN / viloyat", h(f"{lot.customer_tin or '?'} · {lot.customer_region or '?'}")),
         ("Boshlang'ich narx", f"<b>{_price(lot)}</b>"),
-        ("Zakalat", h(tc.pledge_line(lot, used_usd, limit_usd))),
+        ("Kiritiladigan pul", h(tc.pledge_line(lot, used_usd, limit_usd).removeprefix("Kiritiladigan pul: "))),
         ("E'lon qilingan", h(fmt_local(lot.published_at))),
         ("Topshirish muddati", _deadline(lot, now)),
         ("Holat", h(f"{str(tc.STATUS_UZ.get(lot.status, lot.status)).split(' ', 1)[-1]} · saytda: {lot.platform_status or '?'}")),
@@ -587,7 +600,7 @@ def lot_page(ctx: Ctx, lot: Lot, *, used_usd: float, limit_usd: float) -> str:
     elif lot.valuation_method:
         rows.append(("Baholash", h(lot.valuation_method)))
     terms = [
-        f"avans {lot.advance_percent:g}%" if lot.advance_percent is not None else None,
+        f"avans {tc.lot_advance(lot)}",
         f"to'lov {lot.payment_days} kun" if lot.payment_days else None,
         f"ish muddati {lot.execution_days} kun" if lot.execution_days else None,
         f"kafolat {lot.warranty}" if lot.warranty else None,
@@ -642,7 +655,7 @@ def lot_page(ctx: Ctx, lot: Lot, *, used_usd: float, limit_usd: float) -> str:
     body = f"""<h1>{h(lot.title)}</h1>
 <p class="sub">{h(a.get("summary_uz") or "")}</p>
 <div class="actions" style="display:flex;gap:8px;flex-wrap:wrap;margin:0 0 16px">
-{ext_link(lot.url, "Asl e'lonni saytda ochish", "btn open-site")}{chat_button(ctx, f"{lot.source}-{lot.external_id}", "btn ghost")}{lot_actions(ctx, lot)}</div>
+{ext_link(lot.url, "Asl e'lonni saytda ochish", "btn open-site")}{chat_button(ctx, f"{lot.source}-{lot.external_id}", "btn ghost")}{lot_actions(ctx, lot)}{_board_link(ctx, board_stage)}</div>
 <div class="panel"><dl class="kv">{kv}</dl></div>{ai}{criteria}
 {bullets("Malaka talablari", lot.qualification)}{files}{desc}"""
     back = f'<a class="btn ghost" href="{h(ctx.url("/lots"))}">{icon("back")}Barcha lotlar</a>'
@@ -832,7 +845,7 @@ def home_page(ctx: Ctx, *, it: list, goods: list, jobs: list, goods_pledge: floa
                   title="Bosh sahifa", sub="Bugun nima yangi, nima mos, qancha pul va qachon yopiladi")
 
 
-CATALOG_KINDS = (("goods", "Tovarlar"), ("service", "Xizmat / ish"))
+CATALOG_KINDS = (("goods", "Tovarlar"), ("dish", "Bir martalik idishlar"), ("service", "Xizmat / ish"))
 
 
 def catalog_page(ctx: Ctx, rows: list, *, kind: str, q: str, src: str, region: str, regions: list[str],
@@ -852,7 +865,8 @@ def catalog_page(ctx: Ctx, rows: list, *, kind: str, q: str, src: str, region: s
     goods_rows = [r for r in rows if r.kind == "goods"]
     stats = (stat("Hammasida qatnashish uchun", tc.money_uzs(pledge_total),
                   f"{len(known)} ta lot zakalati · {with_pledge} tasida bor", money=True)
-             + stat("Tovar yetkazib berish", counts.get("goods", 0), "ochiq lotlar, muddati o'tmagan")
+             + stat("Bir martalik idishlar" if kind == "dish" else "Tovar yetkazib berish",
+                    counts.get("dish" if kind == "dish" else "goods", 0), "ochiq lotlar, muddati o'tmagan")
              + stat("AI: qatnashsa bo'ladi", good, f"{sum(1 for r in goods_rows if r.ai_verdict)} ta lot tahlil qilingan")
              + stat("Oxirgi yangilanish", fmt_local(max(updated.values())).split(" ")[-1] if updated else "—",
                     "keyingisi: " + (fmt_local(next_scan) if next_scan else "~30 daqiqada")))
@@ -890,7 +904,7 @@ def catalog_page(ctx: Ctx, rows: list, *, kind: str, q: str, src: str, region: s
                        bulk=[], noun="lot", external=lambda r: r.kind != "goods",
                        foot={"title": f"Jami: {len(rows)} ta lot", "pledge": f"<b>{h(tc.money_uzs(pledge_total))}</b>"}
                        if rows else None)
-    pending = sum(1 for r in goods_rows if r.pledge_uzs is None)
+    pending = sum(1 for r in goods_rows if r.pledge_uzs is None and not r.pledge_unknown)
     base = {"k": kind, "q": q, "src": src, "r": region, "y": yon, **_nf_query(nf)}
     mchips = money_chips(ctx, "/all", {"sm": sm, "zk": zk, "av": av}, band_counts, **base)
     money_note = ("«Kiritiladigan pul» — <b>zakalat</b>: ariza berganda birjadagi hisobingizda "
@@ -899,7 +913,9 @@ def catalog_page(ctx: Ctx, rows: list, *, kind: str, q: str, src: str, region: s
                   + (f" {pending} ta lotning kartasi hali o'qilmagan («…») — har 30 daqiqada navbatdagilari o'qiladi."
                      if pending else "")
                   + " «AI xulosa» va «Yutish %» — tovar lotini AI yetkazib beruvchi ko'zi bilan baholaydi "
-                  "(har 30 daqiqada yangi lotlar). xarid.uzex.uz va Hayot birja lotlarida zakalat ko'rsatilmaydi.")
+                  "(har 30 daqiqada yangi lotlar). xarid.uzex.uz lotlarida zakalat ko'rsatilmaydi. "
+                  "Hayot birja: auksionda 3%, tanlash va tenderda lot kartasidagi foiz; birja komissiyasi 0,15% "
+                  "(ko'pi bilan 6,16 mln so'm) — summa ustiga olib borsangiz, jami ko'rinadi.")
     info = (f"Davlat xaridlari ({tc.ALL_SITES}) dagi ochiq tovar va xizmat lotlari "
             "(IT lotlar alohida — «IT tenderlar» bo'limida). "
             "Ro'yxat har 30 daqiqada avtomatik yangilanadi. Xizmat lot qatorini bossangiz — lot asl saytda ochiladi. "
@@ -921,10 +937,17 @@ def catalog_page(ctx: Ctx, rows: list, *, kind: str, q: str, src: str, region: s
               f'<span class="muted">— eng katta {len(uzum)} tasi (jami {uzum_total})</span> '
               f'<a class="btn ghost" href="{h(ctx.url("/all/uzum"))}">Hammasi{icon("next")}</a></h2>{top}'
               f'<h2 style="margin:22px 0 8px">Lotlar</h2>')
-    return layout(ctx, "goods", f"""{dir_chips(ctx, "/all", yon, dir_counts, k=kind, q=q, src=src, r=region, sm=sm, zk=zk, av=av, **_nf_query(nf))}{mchips}
+    dish = kind == "dish"
+    if dish:
+        info = ("Faqat bir martalik (одноразовая) idishlar yetkazib berish lotlari: stakan, tarelka, qoshiq, vilka, "
+                "konteyner va h.k. Lot nomi yoki lot ichidagi mahsulotlar bo'yicha topiladi; idishlar lot summasining "
+                "kamida yarmi bo'lishi kerak. Tibbiy va laboratoriya idishlari kirmaydi. Yangi lotlar Telegramga ham "
+                "yuboriladi. " + info)
+    return layout(ctx, "dish" if dish else "goods", f"""{dir_chips(ctx, "/all", yon, dir_counts, k=kind, q=q, src=src, r=region, sm=sm, zk=zk, av=av, **_nf_query(nf))}{mchips}
 <div class="stats">{stats}</div>{help_box(info, money_note)}{uz}
-{filter_bar(ctx, "/all", inner, xlsx=xl)}{note}{table}""", title="Tovar va xizmat tenderlari",
-                  sub="Davlat xaridlari: tovar yetkazib berish va xizmatlar (IT alohida) · har 30 daqiqada yangilanadi",
+{filter_bar(ctx, "/all", inner, xlsx=xl)}{note}{table}""", title="Bir martalik idishlar" if dish else "Tovar va xizmat tenderlari",
+                  sub="Faqat bir martalik idish yetkazib berish lotlari · har 30 daqiqada yangilanadi" if dish else
+                  "Davlat xaridlari: tovar yetkazib berish va xizmatlar (IT alohida) · har 30 daqiqada yangilanadi",
                   tools=f'<div class="seg">{seg}</div>').replace(
         "<title>", '<meta http-equiv="refresh" content="900"><title>', 1)
 
@@ -1001,10 +1024,14 @@ def _lot_info(lot, d: dict) -> str:
         ("Boshlang'ich narx", f"<b>{h(tc.money_uzs(cost, cur))}</b>" if cost else "noma'lum"),
         ("E'lon qilingan", h(dt(d.get("published")) or "noma'lum")),
         ("Topshirish muddati", h(f"{fmt_local(deadline)} · {remaining_uz(deadline)}") if deadline else "noma'lum"),
-        ("Zakalat", h(f"{d['pledge_pct']:g}%" + (f" = {tc.money_uzs(d['pledge'], cur)}" if d.get("pledge") else ""))
-         if d.get("pledge_pct") else "talab qilinmaydi / noma'lum"),
+        ("Kiritiladigan pul", h(tc.entry_money(d.get("pledge_pct"), d.get("pledge"), d.get("fee"), cur or "UZS",
+                                               unknown=d.get("pledge_pct") is None and "money_v" in d))
+         if d.get("pledge_pct") is not None or d.get("fee") or "money_v" in d
+         else "talab qilinmaydi / noma'lum"),
     ]
-    terms = [f"avans {d['advance_pct']:g}%" if d.get("advance_pct") is not None else None,
+    adv = d.get("advance") if d.get("advance") is not None else (
+        d["advance_pct"] * cost / 100 if d.get("advance_pct") is not None and cost else None)
+    terms = [f"avans {tc.advance_text(d.get('advance_pct'), adv, cur or 'UZS', lot.source)}",
              f"to'lov {d['pay_days']} kun" if d.get("pay_days") else None,
              f"yetkazish {d['exec_days']} kun" if d.get("exec_days") else None,
              f"kafolat {d['warranty']}" if d.get("warranty") else None]
@@ -1130,8 +1157,10 @@ def _lot_totals(ok, tender_sum: float, uzum_sum: float) -> dict[str, str]:
             "over": gap, "status": h(word)}
 
 
-def price_lot_page(ctx: Ctx, lp, *, big: float, detail: dict, ai: dict | None, ai_busy: bool) -> str:
+def price_lot_page(ctx: Ctx, lp, *, big: float, detail: dict, ai: dict | None, ai_busy: bool,
+                   board_stage: str | None = None) -> str:
     """One goods lot: card details, AI summary, every item with its Uzum check."""
+    from app.web.board_view import board_button
     from app.web.tables import price_cols, table_html
 
     lot = lp.lot
@@ -1152,6 +1181,7 @@ def price_lot_page(ctx: Ctx, lp, *, big: float, detail: dict, ai: dict | None, a
              + stat("Ortiqcha summa", tc.money_uzs(max(lp.overpay(big), 0)), f"Uzum ≥{big:g}× arzon bo'lganlar"))
     head = (f'<div class="panel"><b style="font-size:15px">{h(detail.get("title") or lot.title)}</b>'
             f'<p style="margin:10px 0 0;display:flex;gap:6px;flex-wrap:wrap">{ext_btn(lot.url, "doc", "Lotni tender saytida ochish")} '
+            f'{board_button(ctx, lot.id, board_stage)} '
             f'<a class="btn ghost xs" href="#ai">{icon("bot")}AI xulosasi</a> {chat_button(ctx, lot.id)} '
             f'<a class="btn ghost xs" href="#items">{icon("cart")}Mahsulotlar</a> '
             f'<a class="btn link xs" href="{h(ctx.url("/all/uzum", f="lots"))}">{icon("prev")}Lotlar</a></p></div>')

@@ -333,3 +333,31 @@ class Lot(TimestampMixin, Base):
     notified_at: Mapped[datetime | None]
     reminders_sent: Mapped[list[str]] = mapped_column(JSON, default=list)
     raw: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+
+
+class BoardItem(Base):
+    """«Qatnashaman» board: a lot I decided to take part in, and how far I got (app/tenders/board.py).
+
+    Any lot of the five sites can be here, IT or not; the lot's facts are copied in when it is added, so the
+    board still shows it after the lot leaves the listings."""
+
+    __tablename__ = "board_items"
+    __table_args__ = (UniqueConstraint("source", "external_id", name="uq_board_items_source_external"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    source: Mapped[str] = mapped_column(String(32))
+    external_id: Mapped[str] = mapped_column(String(64))
+    stage: Mapped[str] = mapped_column(String(16), default="plan", index=True)
+    title: Mapped[str] = mapped_column(Text, default="")
+    url: Mapped[str] = mapped_column(Text, default="")
+    customer: Mapped[str | None] = mapped_column(Text)
+    region: Mapped[str | None] = mapped_column(Text)
+    start_cost: Mapped[float | None] = mapped_column(Float)
+    currency: Mapped[str] = mapped_column(String(8), default="UZS")
+    deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    entry_money: Mapped[str | None] = mapped_column(Text)  # «kiritiladigan pul» as shown when added
+    advance: Mapped[str | None] = mapped_column(Text)
+    note: Mapped[str] = mapped_column(Text, default="")
+    position: Mapped[int] = mapped_column(Integer, default=0)  # order inside a column
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    stage_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

@@ -172,12 +172,27 @@ def lot_uzs(lot: Lot) -> float | None:
     return lot.start_cost * lot.usd_rate if lot.currency == "USD" and lot.usd_rate else None
 
 
+def _money_cell(pct: float | None, pledge: float | None, fee: float | None, currency: str = "UZS") -> str:
+    """Zakalat to the so'm with its %, and — where the fee is known — the fee and the total to put in."""
+    lines = []
+    if pct and pledge is not None:
+        lines.append(f'{h(tc.money_exact(pledge, currency))} <span class="muted">· {h(tc.pct_text(pct))}</span>')
+    if fee:
+        lines.append(f'<span class="muted">+ komissiya {h(tc.money_exact(fee))}</span>')
+        if pct and pledge is not None and currency == "UZS":
+            lines.append(f"<b>= {h(tc.money_exact(pledge + fee))}</b>")
+    return "<br>".join(lines) or '<span class="muted">yo\'q</span>'
+
+
 def _pledge_cell(lot: Lot) -> str:
-    if not lot.pledge_percent:
+    if lot.pledge_percent is None and lot.source == "hayotbirja":
+        return '<span class="muted" title="Lot kartasida zakalat ko\'rsatilmagan">noma\'lum</span>'
+    if not lot.pledge_percent and not tc.lot_fee(lot):
         return '<span class="muted">yo\'q</span>'
     v = pledge_uzs(lot)
-    amount = tc.money_uzs(v) if v else tc.money_uzs(lot.pledge_amount, lot.currency)
-    return f'<span>{h(amount)} <span class="muted">· {lot.pledge_percent:g}%</span></span>'
+    if v:
+        return _money_cell(lot.pledge_percent, v, tc.lot_fee(lot))
+    return _money_cell(lot.pledge_percent, lot.pledge_amount, tc.lot_fee(lot), lot.currency or "UZS")
 
 
 
@@ -204,7 +219,8 @@ LOT_COLS: list[Col] = [
         lambda c, lot, n: _lot_price(lot), lambda lot: lot.start_cost, "desc", 16, "num"),
     Col("pledge", "Kiritiladigan pul (zakalat)", lambda lot: pledge_uzs(lot),
         lambda c, lot, n: _pledge_cell(lot), lambda lot: round(pledge_uzs(lot)), "desc", 18, "num"),
-    Col("advance", "Avans", lambda lot: lot.advance_percent, lambda c, lot, n: _adv_cell(lot.advance_percent),
+    Col("advance", "Avans", lambda lot: lot.advance_percent,
+        lambda c, lot, n: _adv_cell(lot.advance_percent, tc.advance_amount(lot), lot.source, lot.currency or "UZS"),
         lambda lot: lot.advance_percent if lot.advance_percent is not None else "", "desc", 9, "num"),
     Col("verdict", "AI xulosa", lambda lot: VERDICT_RANK.get(lot.verdict or ""),
         lambda c, lot, n: _verdict_pill(lot), lambda lot: lot.verdict or "", "desc", 14),
@@ -406,6 +422,8 @@ def _cat_price(r) -> str:
 
 
 def _cat_title(r) -> str:
+    if r.dish_names and r.is_category:
+        return r.dish_names
     return f"{r.title} (kategoriya)" if r.is_category else r.title
 
 
@@ -433,12 +451,14 @@ GOODS_VERDICT = {"QATNASHISH MUMKIN": ("good", "Qatnashsa bo'ladi", 0), "SHARTLI
 
 
 def _cat_pledge_cell(r) -> str:
+    if r.pledge_unknown:
+        return '<span class="muted" title="Lot kartasida zakalat ko\'rsatilmagan">noma\'lum</span>'
     if r.pledge_uzs is None:
         return ('<span class="muted" title="Lot kartasi hali o\'qilmagan">…</span>' if r.kind == "goods"
                 else '<span class="muted">—</span>')
-    if not r.pledge_uzs:
+    if not r.pledge_uzs and not r.fee:
         return '<span class="muted">yo\'q</span>'
-    return f'{h(tc.money_uzs(r.pledge_uzs))} <span class="muted">· {r.pledge_pct:g}%</span>'
+    return _money_cell(r.pledge_pct if r.pledge_uzs else None, r.pledge_uzs, r.fee)
 
 
 def _cat_verdict_cell(r) -> str:
@@ -463,10 +483,20 @@ BAND_GROUPS = {"sm": SUM_BANDS, "zk": PLEDGE_BANDS, "av": ADVANCE_BANDS}
 BAND_TITLES = {"sm": "Boshlang'ich summa", "zk": "Zakalat", "av": "Avans"}
 
 
-def _adv_cell(v: float | None) -> str:
+def _adv_cell(v: float | None, amount: float | None = None, source: str | None = None,
+              currency: str = "UZS") -> str:
+    """The exact share (2 decimals) with the exact sum under it; where to look when the card has none."""
     if v is None:
-        return '<span class="muted">—</span>'
-    return f"{v:g}%" if v else '<span class="muted">yo\'q</span>'
+        where = tc.ADVANCE_ELSEWHERE.get(source or "")
+        if not where:
+            return '<span class="muted">—</span>'
+        label = "hujjatda" if source == "xarid_tanlov" else "saytda yo'q"
+        return f'<span class="muted" title="{h(where)}">{h(label)}</span>'
+    if not v:
+        return '<span class="muted">yo\'q</span>'
+    if amount is None:
+        return h(tc.pct_text(v))
+    return f'{h(tc.pct_text(v))}<br><span class="muted">{h(tc.money_exact(amount, currency))}</span>'
 
 
 CATALOG_COLS: list[Col] = [
@@ -488,7 +518,7 @@ CATALOG_COLS: list[Col] = [
         lambda c, r, n: _cat_price(r), lambda r: r.start_cost, "desc", 16, "num"),
     Col("pledge", "Kiritiladigan pul (zakalat)", lambda r: r.pledge_uzs, lambda c, r, n: _cat_pledge_cell(r),
         lambda r: round(r.pledge_uzs) if r.pledge_uzs is not None else "", "desc", 18, "num"),
-    Col("advance", "Avans", lambda r: r.advance_pct, lambda c, r, n: _adv_cell(r.advance_pct),
+    Col("advance", "Avans", lambda r: r.advance_pct, lambda c, r, n: _adv_cell(r.advance_pct, r.advance_uzs, r.source),
         lambda r: r.advance_pct if r.advance_pct is not None else "", "desc", 9, "num"),
     Col("verdict", "AI xulosa", lambda r: GOODS_VERDICT[r.ai_verdict][2] if r.ai_verdict in GOODS_VERDICT else None,
         lambda c, r, n: _cat_verdict_cell(r), lambda r: GOODS_VERDICT.get(r.ai_verdict, ("", r.ai_verdict))[1],
